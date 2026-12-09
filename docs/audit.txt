@@ -1,0 +1,35 @@
+audit: 1796 checked, decoded 1738, failed 58 (Video/Ini nodes skipped)
+  decoded MIX: 143
+  decoded animation: 650
+  decoded audio: 323
+  decoded image: 26
+  decoded palette: 13
+  decoded text,: 583
+  failure reasons:
+       2  no data
+      56  untyped binary asset; no decoder matched the bytes
+  fail Entry A22319FD head: E6 05 E7 05 F0 05 FD 05 14 06 21 06 27 06 37 06 49 06 4E 06 60 06 65 06 6B 06 73 06 8A 06 9F 06 : untyped binary asset; no decoder matched the bytes
+  fail Entry A22515FC head: E6 05 E7 05 F0 05 F8 05 0A 06 12 06 17 06 26 06 39 06 40 06 51 06 58 06 5D 06 64 06 7B 06 8E 06 : untyped binary asset; no decoder matched the bytes
+  fail Entry A2300CFE head: E6 05 E7 05 F0 05 F7 05 08 06 0F 06 15 06 27 06 39 06 40 06 53 06 58 06 5D 06 65 06 76 06 89 06 : untyped binary asset; no decoder matched the bytes
+  fail Entry 54C2D545 head: 58 43 43 20 62 79 20 4F 6C 61 66 20 76 61 6E 20 64 65 72 20 53 70 65 6B 1A 04 17 27 10 19 80 00 : untyped binary asset; no decoder matched the bytes
+  fail Entry 8E0A55F6 head: 00 DA 82 A6 A6 95 17 19 19 83 0E C3 80 B8 B0 10 B0 B0 B0 B0 B0 B0 95 95 95 95 95 18 19 19 19 19 : untyped binary asset; no decoder matched the bytes
+  fail Entry 9FA63DFF head: FF FF FF FF FF FF FF FF FF FF FF FF 08 0B 0A 09 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF : untyped binary asset; no decoder matched the bytes
+  fail Entry CEDCF1B6 head: 00 7B 6E AD B4 1A 7D 1E 1F E8 D5 E2 2E 7A E4 62 57 57 E4 E4 E4 E4 1A 7C 1B 7D 1C 1D 1D 1E 08 08 : untyped binary asset; no decoder matched the bytes
+  fail Entry 8D9E3DF2 : no data
+  fail Entry D1D7822E head: 92 5F 04 00 00 FA 00 00 00 03 00 00 00 31 31 31 00 2A 2A 00 2A 00 15 3F 15 3F 3F 15 3F 3B 16 29 : untyped binary asset; no decoder matched the bytes
+  fail Entry D3ADF127 head: 77 7E 04 00 00 FA 00 00 00 03 00 00 00 18 1A 18 0A 0E 0C 16 1A 1A 18 1A 1A 29 22 1E 1E 1C 1A 1A : untyped binary asset; no decoder matched the bytes
+  fail Entry E31C32D1 head: 0A 0B 04 00 00 FA 00 00 00 03 00 00 00 20 19 00 1D 16 00 1A 14 00 17 12 00 14 0F 00 11 0D 00 0E : untyped binary asset; no decoder matched the bytes
+  fail Entry E50032D1 head: 33 09 04 00 00 FA 00 00 00 03 00 00 00 20 19 00 1D 16 00 1A 14 00 17 12 00 14 0F 00 11 0D 00 0E : untyped binary asset; no decoder matched the bytes
+  fail Entry 69FB3FE6 head: C7 0F 04 00 00 FA 00 00 00 03 00 00 00 15 00 15 3F 00 3F 3F 00 3F 3F 00 3F 3F 00 3F 3F 00 3F 3F : untyped binary asset; no decoder matched the bytes
+  fail Entry 6A033FE6 head: D6 10 04 00 00 FA 00 00 00 03 00 00 00 15 3F 15 00 39 00 00 2F 00 00 24 00 00 00 00 2D 26 00 2A : untyped binary asset; no decoder matched the bytes
+  fail Entry A22515FC head: 8C 05 8D 05 96 05 9E 05 B0 05 B8 05 BD 05 CC 05 DF 05 E6 05 F7 05 FE 05 03 06 0A 06 21 06 34 06 : untyped binary asset; no decoder matched the bytes
+  fail Entry 8D9E3DF2 : no data
+  fail Entry CACDA8CF head: 11 00 04 00 00 FA 00 00 00 00 81 0C FE FE F9 0C 81 0C 80 : untyped binary asset; no decoder matched the bytes
+  fail Entry CCCDA8CF head: 7C 07 04 00 00 FA 00 00 00 00 81 0C FE 6C 05 0C 87 19 11 13 16 19 19 19 FE A1 00 1B 40 A8 FE 51 : untyped binary asset; no decoder matched the bytes
+  fail Entry CCCDB0CF head: 86 07 04 00 00 FA 00 00 00 00 81 0C FE BF 3D 0C 81 28 F0 C0 3D FE 0C 01 0C FF 26 01 C0 3D 82 48 : untyped binary asset; no decoder matched the bytes
+  fail Entry CCCDB4CF head: C0 07 04 00 00 FA 00 00 00 00 81 0C FE 3C 32 0C 84 3E 3B 3B 3B FE 3C 01 0C 84 3E 37 37 37 FE 3C : untyped binary asset; no decoder matched the bytes
+  fail Entry CCEFB0CF head: 58 06 04 00 00 FA 00 00 00 00 81 0C FE BF 3D 0C 81 28 F0 C0 3D FE 0C 01 0C FF 26 01 C0 3D 82 48 : untyped binary asset; no decoder matched the bytes
+  fail Entry CECDA8CF head: 4B 06 04 00 00 FA 00 00 00 00 81 0C FE 41 24 0C 83 17 17 17 50 08 20 09 30 0E 60 0F 50 20 10 10 : untyped binary asset; no decoder matched the bytes
+  fail Entry CECDACCF head: A1 07 04 00 00 FA 00 00 00 00 81 0C FE 6C 05 0C 87 19 11 13 16 19 19 19 FE A1 00 1B 40 A8 FE 51 : untyped binary asset; no decoder matched the bytes
+  fail Entry CECDB0CF head: 86 07 04 00 00 FA 00 00 00 00 81 0C FE BF 3D 0C 81 28 F0 C0 3D FE 0C 01 0C FF 26 01 C0 3D 82 48 : untyped binary asset; no decoder matched the bytes
+  fail Entry CEEFB0CF head: 46 06 04 00 00 FA 00 00 00 00 81 0C FE BF 3D 0C 81 28 F0 C0 3D FE 0C 01 0C FF 26 01 C0 3D 82 48 : untyped binary asset; no decoder matched the bytes
