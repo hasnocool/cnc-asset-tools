@@ -1,0 +1,11 @@
+[package]
+name = "cnc-deps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Asset mapping/dependency graph for C&C Remastered: MIX containment, INI references, palettes, audio, video"
+
+[dependencies]
+cnc-mix = { path = "../mix" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

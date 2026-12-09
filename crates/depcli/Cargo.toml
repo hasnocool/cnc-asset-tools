@@ -1,0 +1,13 @@
+[package]
+name = "cnc-dep-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI: scan C&C asset dependencies, export trees/DOT/Mermaid/JSON, query graph"
+
+[[bin]]
+name = "cncdeps"
+path = "src/main.rs"
+
+[dependencies]
+cnc-deps = { path = "../deps" }

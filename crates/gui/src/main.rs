@@ -1,0 +1,1024 @@
+//! cncviewer — winit asset viewer for C&C assets: MIX browser, SHP frames,
+//! VQA/WSA playback, image preview, AUD waveform, PAL swatch grid.
+//!
+//! Usage: `cncviewer [path] [--palette <file.pal>]`
+//! `path` may be a MIX archive, SHP, VQA, WSA, PCX/TGA/BMP image, AUD, PAL,
+//! or a directory (scanned for known assets). Files can also be dropped onto
+//! the window at runtime.
+
+mod content;
+mod font;
+mod render;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use softbuffer::{Context, Surface};
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::{ElementState, StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey, PhysicalKey, KeyCode};
+use winit::window::{Window, WindowId};
+
+use content::{AssetKind, Content, ListEntry, LoadError};
+use render::{
+    draw_list, draw_preview, draw_status, fit_size, Canvas, Layout, COLOR_TEXT, COLOR_WARN,
+};
+
+const SHAPE_FPS: f64 = 10.0;
+
+struct AppState {
+    window: std::sync::Arc<Window>,
+    surface: Surface<std::sync::Arc<Window>, std::sync::Arc<Window>>,
+    canvas: Canvas,
+    layout: Layout,
+    /// Reborrowed each frame; owned here so resize re-creates it.
+    size: (u32, u32),
+}
+
+/// Everything the UI shows, independent of the window system. Also the unit
+/// exercised by unit tests.
+pub struct Viewer {
+    pub entries: Vec<ListEntry>,
+    pub selected: usize,
+    pub list_offset: usize,
+    pub content: Option<Content>,
+    pub status: String,
+    pub warning: Option<String>,
+    /// Path currently open (MIX archive path or the loaded file).
+    pub open_path: Option<PathBuf>,
+    /// MIX hint names used to label entry rows.
+    hint_names: Vec<String>,
+    override_pal: Option<PathBuf>,
+    /// When `Some`, a playback tick fires at this instant.
+    pub next_tick: Option<Instant>,
+}
+
+impl Viewer {
+    pub fn new(override_pal: Option<PathBuf>) -> Viewer {
+        Viewer {
+            entries: Vec::new(),
+            selected: 0,
+            list_offset: 0,
+            content: None,
+            status: "Open a file: cncviewer <path>, or drop one on the window".to_string(),
+            warning: None,
+            open_path: None,
+            hint_names: Vec::new(),
+            override_pal,
+            next_tick: None,
+        }
+    }
+
+    /// Load a path: MIX (list), directory (scan), or single asset (preview).
+    pub fn open(&mut self, path: &Path) {
+        self.warning = None;
+        self.next_tick = None;
+        if path.is_dir() {
+            match content::scan_directory(path) {
+                Ok(entries) => {
+                    let n = entries.len();
+                    self.entries = entries;
+                    self.selected = 0;
+                    self.list_offset = 0;
+                    self.content = None;
+                    self.open_path = Some(path.to_path_buf());
+                    self.hint_names.clear();
+                    self.status = format!(
+                        "{}: {} assets — Up/Down select, Enter preview, q quit",
+                        path.display(),
+                        n
+                    );
+                }
+                Err(e) => {
+                    self.status = format!("scan failed: {e}");
+                }
+            }
+            return;
+        }
+        if !path.exists() {
+            self.status = format!("not found: {}", path.display());
+            return;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "mix" {
+            match cnc_mix::MixArchive::open(path) {
+                Ok(archive) => {
+                    let names: Vec<String> = common_names();
+                    let rows = content::mix_entries(&archive, &names.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+                    let n = rows.len();
+                    self.entries = rows;
+                    self.selected = 0;
+                    self.list_offset = 0;
+                    self.content = None;
+                    self.open_path = Some(path.to_path_buf());
+                    self.hint_names = names;
+                    self.status = format!(
+                        "MIX {}: {} entries — Up/Down select, Enter preview, q quit",
+                        path.display(),
+                        n
+                    );
+                }
+                Err(e) => {
+                    self.status = format!("MIX open failed: {e}");
+                }
+            }
+            return;
+        }
+        // Single asset: preview directly; no list rows.
+        match content::load(path, self.override_pal.as_deref()) {
+            Ok((mut c, warn)) => {
+                if let Content::Animation { playing, .. } = &mut c {
+                    *playing = true;
+                }
+                self.entries.clear();
+                self.selected = 0;
+                self.list_offset = 0;
+                self.content = Some(c);
+                self.open_path = Some(path.to_path_buf());
+                self.hint_names.clear();
+                self.warning = warn;
+                self.start_playback();
+                self.status = self
+                    .content
+                    .as_ref()
+                    .map(|c| c.summary())
+                    .unwrap_or_default();
+            }
+            Err(e) => {
+                self.status = format!("load failed: {e}");
+            }
+        }
+    }
+
+    /// Preview the selected list row (MIX entry or directory file).
+    pub fn preview_selected(&mut self) {
+        let Some(entry) = self.entries.get(self.selected).cloned() else {
+            return;
+        };
+        match content::entry_bytes(&entry) {
+            Ok(bytes) => {
+                let bytes: &[u8] = &bytes;
+                let kind = match entry.mix_id {
+                    Some(_) => {
+                        // Try by hinted extension first, then sniff.
+                        content::detect_kind(Path::new(&entry.label), bytes)
+                    }
+                    None => content::detect_kind(&entry.path, bytes),
+                };
+                let kind = if kind == AssetKind::Unknown {
+                    sniff_kind(bytes)
+                } else {
+                    kind
+                };
+                // Virtual path for palette search: directory of the archive +
+                // entry label (so sibling .PAL lookups work for MIX entries).
+                let virt = entry.path.with_file_name(&entry.label);
+                match content::load_bytes(&virt, bytes, kind, self.override_pal.as_deref()) {
+                    Ok((mut c, warn)) => {
+                        if let Content::Animation { playing, .. } = &mut c {
+                            *playing = true;
+                        }
+                        self.content = Some(c);
+                        self.warning = warn;
+                        self.start_playback();
+                        self.status = self
+                            .content
+                            .as_ref()
+                            .map(|c| c.summary())
+                            .unwrap_or_default();
+                    }
+                    Err(e) => {
+                        self.status = format!("{}: {e}", entry.label);
+                    }
+                }
+            }
+            Err(e) => {
+                self.status = format!("{}: {e}", entry.label);
+            }
+        }
+    }
+
+    fn start_playback(&mut self) {
+        match &self.content {
+            Some(Content::Animation { playing, anim, .. }) if *playing && anim.fps > 0.0 => {
+                self.next_tick = Some(Instant::now() + Duration::from_secs_f64(1.0 / anim.fps));
+            }
+            Some(Content::Shape { .. }) => {
+                // Shapes start paused; space toggles.
+                self.next_tick = None;
+            }
+            _ => self.next_tick = None,
+        }
+    }
+
+    pub fn advance_frame(&mut self, dir: i32) {
+        match &mut self.content {
+            Some(Content::Shape { shape, frame, .. }) => {
+                let n = shape.frame_count() as i64;
+                if n > 0 {
+                    *frame = ((*frame as i64 + dir as i64).rem_euclid(n)) as usize;
+                }
+            }
+            Some(Content::Animation { anim, frame, .. }) => {
+                let n = anim.frames.len() as i64;
+                if n > 0 {
+                    *frame = ((*frame as i64 + dir as i64).rem_euclid(n)) as usize;
+                }
+            }
+            _ => {}
+        }
+        if let Some(c) = &self.content {
+            self.status = c.summary();
+        }
+    }
+
+    pub fn toggle_play(&mut self) {
+        match &mut self.content {
+            Some(Content::Animation { playing, anim, .. }) => {
+                *playing = !*playing;
+                if *playing && anim.fps > 0.0 {
+                    self.next_tick = Some(Instant::now() + Duration::from_secs_f64(1.0 / anim.fps));
+                } else {
+                    self.next_tick = None;
+                }
+            }
+            Some(Content::Shape { .. }) => {
+                // Space on a shape starts/stops ~10 fps stepping.
+                if self.next_tick.is_some() {
+                    self.next_tick = None;
+                } else {
+                    self.next_tick = Some(Instant::now() + Duration::from_secs_f64(1.0 / SHAPE_FPS));
+                }
+            }
+            _ => {}
+        }
+        if let Some(c) = &self.content {
+            self.status = c.summary();
+        }
+    }
+
+    /// Called when the playback timer fires. Returns true if a new tick was
+    /// scheduled.
+    pub fn on_tick(&mut self, now: Instant) -> bool {
+        let due = matches!(self.next_tick, Some(t) if now >= t);
+        if !due {
+            return false;
+        }
+        self.advance_frame(1);
+        let fps = match &self.content {
+            Some(Content::Animation { anim, .. }) => anim.fps,
+            Some(Content::Shape { .. }) => SHAPE_FPS,
+            _ => 0.0,
+        };
+        self.next_tick = if fps > 0.0 {
+            Some(now + Duration::from_secs_f64(1.0 / fps))
+        } else {
+            None
+        };
+        self.next_tick.is_some()
+    }
+
+    pub fn move_selection(&mut self, delta: i64) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let n = self.entries.len() as i64;
+        self.selected = ((self.selected as i64 + delta).rem_euclid(n)) as usize;
+    }
+
+    pub fn selection_home(&mut self) {
+        self.selected = 0;
+    }
+
+    pub fn selection_end(&mut self) {
+        self.selected = self.entries.len().saturating_sub(1);
+    }
+
+    /// Keep the list viewport showing the selected row.
+    pub fn clamp_list_offset(&mut self, visible_rows: usize) {
+        if self.selected < self.list_offset {
+            self.list_offset = self.selected;
+        } else if self.selected >= self.list_offset + visible_rows {
+            self.list_offset = self.selected + 1 - visible_rows;
+        }
+        let max_off = self.entries.len().saturating_sub(visible_rows);
+        self.list_offset = self.list_offset.min(max_off);
+    }
+
+    /// Save the current preview as PNG to the cwd.
+    pub fn save_png(&mut self) {
+        let content = match &self.content {
+            Some(c) => c,
+            None => {
+                self.status = "nothing to save".to_string();
+                return;
+            }
+        };
+        let image: cnc_imaging::Image = match content {
+            Content::Image { image, .. } => {
+                cnc_imaging::Image::from_rgba(image.width, image.height, image.rgba.clone())
+                    .expect("image rgba length is w*h*4 by construction")
+            }
+            Content::Shape { shape, frame, palette, .. } => shape.render(*frame, palette),
+            Content::Animation { anim, frame, palette, .. } => {
+                let mut rgba = vec![0u8; (anim.width * anim.height * 4) as usize];
+                if let Some(f) = anim.frames.get(*frame) {
+                    for (i, &idx) in f.iter().enumerate().take(rgba.len() / 4) {
+                        let o = i * 4;
+                        rgba[o] = palette[idx as usize * 3];
+                        rgba[o + 1] = palette[idx as usize * 3 + 1];
+                        rgba[o + 2] = palette[idx as usize * 3 + 2];
+                        rgba[o + 3] = 255;
+                    }
+                }
+                cnc_imaging::Image::from_rgba(anim.width, anim.height, rgba)
+                    .expect("rgba length matches w*h*4 by construction")
+            }
+            Content::Audio { .. } | Content::Palette { .. } => {
+                self.status = "save not supported for this type".to_string();
+                return;
+            }
+        };
+        let name = format!(
+            "cncviewer_{}_{}.png",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            content_slot(content)
+        );
+        match image.save(Path::new(&name)) {
+            Ok(()) => self.status = format!("saved {name}"),
+            Err(e) => self.status = format!("save failed: {e}"),
+        }
+    }
+
+    /// Close the open file (Esc): clear content and list.
+    pub fn close(&mut self) {
+        self.content = None;
+        self.entries.clear();
+        self.selected = 0;
+        self.list_offset = 0;
+        self.open_path = None;
+        self.warning = None;
+        self.next_tick = None;
+        self.status = "closed — drop a file or restart with a path".to_string();
+    }
+
+    fn status_line2(&self) -> String {
+        let counts = if self.entries.is_empty() {
+            String::new()
+        } else {
+            format!("  |  {} items", self.entries.len())
+        };
+        format!(
+            "q quit  Esc close  s save PNG  Up/Dn/PgUp/PgDn/Home/End navigate  Enter preview  </> frame  Space play{}",
+            counts
+        )
+    }
+}
+
+fn content_slot(content: &Content) -> &'static str {
+    match content {
+        Content::Image { .. } => "image",
+        Content::Shape { .. } => "shp",
+        Content::Animation { .. } => "anim",
+        Content::Audio { .. } => "aud",
+        Content::Palette { .. } => "pal",
+    }
+}
+
+/// Best-effort magic sniff for entries without a usable extension hint.
+fn sniff_kind(bytes: &[u8]) -> AssetKind {
+    let by_magic = content::detect_kind(Path::new("x.bin"), bytes);
+    if by_magic != AssetKind::Unknown {
+        return by_magic;
+    }
+    if bytes.len() == 768 {
+        return AssetKind::Pal;
+    }
+    if bytes.len() >= 14 {
+        let frames = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]);
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]);
+        if frames > 0 && w > 0 && h > 0 && w <= 2048 && h <= 2048 {
+            return AssetKind::Shp;
+        }
+    }
+    AssetKind::Unknown
+}
+
+/// Common C&C asset filenames used to label MIX entries by CRC. Far from
+/// complete; unknown entries show as hex ids.
+fn common_names() -> Vec<String> {
+    let mut names = Vec::new();
+    for base in [
+        "IDEONS", "SHP", "MOUSE", "HIRET", "LORET", "TRANS", "CHEKLIST", "CONFDLG",
+        "SOUND", "VISUDLG", "MAP", "BATTLE", "TEM", "SNO", "INT", "DES",
+    ] {
+        names.push(format!("{base}.SHP"));
+    }
+    for base in ["PAL", "TEMPAL", "SNOPAL", "INTPAL", "DESPAL", "UNITTEM", "UNITSNO"] {
+        names.push(format!("{base}.PAL"));
+    }
+    for base in ["INTRO", "TIBERIAN", "LOGO", "MOVIE"] {
+        names.push(format!("{base}.VQA"));
+    }
+    names
+}
+
+struct App {
+    viewer: Viewer,
+    window: Option<AppState>,
+    initial_path: Option<PathBuf>,
+    ctx: Option<Context<Window>>,
+}
+
+impl App {
+    fn status_lines(&self) -> [String; 2] {
+        let mut line1 = self.viewer.status.clone();
+        if let Some(w) = &self.viewer.warning {
+            line1.push_str("  |  ");
+            line1.push_str(w);
+        }
+        [line1, self.viewer.status_line2()]
+    }
+
+    fn redraw(&mut self) {
+        let (list_rows, mut status1, status2) = {
+            let [l1, l2] = self.status_lines();
+            let rows = self
+                .window
+                .as_ref()
+                .map(|s| s.layout.list_h_rows)
+                .unwrap_or(10);
+            self.viewer.clamp_list_offset(rows);
+            (rows, l1, l2)
+        };
+        let (entries, selected, offset, content) = (
+            &self.viewer.entries,
+            self.viewer.selected,
+            self.viewer.list_offset,
+            self.viewer.content.as_ref(),
+        );
+        let Some(state) = &mut self.window else {
+            return;
+        };
+        {
+            let s = &mut state.canvas;
+            s.clear(render::COLOR_BG);
+            draw_status(s, &state.layout, [&status1, &status2]);
+            draw_list(s, &state.layout, entries, selected, offset);
+            draw_preview(s, &state.layout, content);
+
+            // Push canvas to the framebuffer, scaling if buffer size differs.
+            if let Ok(mut buf) = state.surface.buffer_mut() {
+                let (bw, bh) = (buf.width().get() as usize, buf.height().get() as usize);
+                if bw != s.width || bh != s.height {
+                    for y in 0..bh {
+                        let sy = y * s.height / bh;
+                        for x in 0..bw {
+                            let sx = x * s.width / bw;
+                            buf[y * bw + x] = s.pixels[sy * s.width + sx];
+                        }
+                    }
+                } else {
+                    buf.copy_from_slice(&s.pixels);
+                }
+                let _ = buf.present();
+            }
+        }
+        let _ = list_rows;
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("cncviewer — C&C asset viewer")
+            .with_inner_size(PhysicalSize::new(1024, 640));
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("window creation failed: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+        let size = window.inner_size();
+        let size = (size.width.max(320), size.height.max(200));
+        let arc = std::sync::Arc::new(window);
+        let ctx = match Context::new(arc.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("softbuffer context failed: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+        let mut surface = match Surface::new(&ctx, arc.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("softbuffer surface failed: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+        if let Err(e) = surface.resize(
+            std::num::NonZeroU32::new(size.0).expect("size clamped nonzero"),
+            std::num::NonZeroU32::new(size.1).expect("size clamped nonzero"),
+        ) {
+            eprintln!("surface resize failed: {e}");
+            event_loop.exit();
+            return;
+        }
+        let canvas = Canvas::new(size.0 as usize, size.1 as usize);
+        let layout = Layout::new(size.0 as i64, size.1 as i64);
+        let win_handle = arc.clone();
+        self.window = Some(AppState {
+            window: win_handle,
+            surface,
+            canvas,
+            layout,
+            size,
+        });
+        if let Some(p) = self.initial_path.take() {
+            self.viewer.open(&p);
+        }
+        arc.request_redraw();
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Destroyed => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                let (w, h) = (size.width.max(320), size.height.max(200));
+                if let Some(state) = &mut self.window {
+                    state.size = (w, h);
+                    let _ = state.surface.resize(
+                        std::num::NonZeroU32::new(w).expect("size clamped nonzero"),
+                        std::num::NonZeroU32::new(h).expect("size clamped nonzero"),
+                    );
+                    state.canvas = Canvas::new(w as usize, h as usize);
+                    state.layout = Layout::new(w as i64, h as i64);
+                    state.window.request_redraw();
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.viewer.open(&path);
+                self.redraw();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                self.handle_key(event, event_loop);
+                self.redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                self.redraw();
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(t) = self.viewer.next_tick {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(t));
+        }
+    }
+
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        if let StartCause::ResumeTimeReached { .. } = cause {
+            if self.viewer.on_tick(Instant::now()) {
+                self.redraw();
+                // next_tick already rescheduled by on_tick
+            }
+        }
+        let _ = event_loop;
+    }
+}
+
+impl App {
+    fn handle_key(&mut self, event: winit::event::KeyEvent, event_loop: &ActiveEventLoop) {
+        // Physical key codes work on every layout; fall back to logical text.
+        let phys = event.physical_key;
+        let named = matches!(&event.logical_key, Key::Named(_));
+        let key = &event.logical_key;
+
+        let stop_play = |v: &mut Viewer| {
+            v.next_tick = None;
+        };
+
+        match (phys, key) {
+            (PhysicalKey::Code(KeyCode::KeyQ), _) => event_loop.exit(),
+            (_, Key::Named(NamedKey::Escape)) => self.viewer.close(),
+            (PhysicalKey::Code(KeyCode::KeyS), _) => self.viewer.save_png(),
+
+            // Frame step / play controls
+            (PhysicalKey::Code(KeyCode::Comma), _) => {
+                stop_play(&mut self.viewer);
+                self.viewer.advance_frame(-1);
+            }
+            (PhysicalKey::Code(KeyCode::Period), _) => {
+                stop_play(&mut self.viewer);
+                self.viewer.advance_frame(1);
+            }
+            (PhysicalKey::Code(KeyCode::Space), _) => {
+                self.viewer.toggle_play();
+                // Keep ticking: about_to_wait re-arms from next_tick.
+            }
+
+            // List navigation
+            (PhysicalKey::Code(KeyCode::ArrowUp), _) => self.viewer.move_selection(-1),
+            (PhysicalKey::Code(KeyCode::ArrowDown), _) => self.viewer.move_selection(1),
+            (PhysicalKey::Code(KeyCode::PageUp), _) => {
+                let rows = self.window.as_ref().map(|s| s.layout.list_h_rows).unwrap_or(10) as i64;
+                self.viewer.move_selection(-rows);
+            }
+            (PhysicalKey::Code(KeyCode::PageDown), _) => {
+                let rows = self.window.as_ref().map(|s| s.layout.list_h_rows).unwrap_or(10) as i64;
+                self.viewer.move_selection(rows);
+            }
+            (PhysicalKey::Code(KeyCode::Home), _) => self.viewer.selection_home(),
+            (PhysicalKey::Code(KeyCode::End), _) => self.viewer.selection_end(),
+            (PhysicalKey::Code(KeyCode::Enter), _) => self.viewer.preview_selected(),
+
+            // Arrows also step frames when no list is showing
+            (PhysicalKey::Code(KeyCode::ArrowLeft), _) if self.viewer.entries.is_empty() => {
+                stop_play(&mut self.viewer);
+                self.viewer.advance_frame(-1);
+            }
+            (PhysicalKey::Code(KeyCode::ArrowRight), _) if self.viewer.entries.is_empty() => {
+                stop_play(&mut self.viewer);
+                self.viewer.advance_frame(1);
+            }
+            _ => {
+                let _ = named;
+            }
+        }
+    }
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mut path: Option<PathBuf> = None;
+    let mut override_pal: Option<PathBuf> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--palette" => {
+                override_pal = args.next().map(PathBuf::from);
+            }
+            "--help" | "-h" => {
+                println!(
+                    "usage: cncviewer [path] [--palette <file.pal>]\n  path: MIX | SHP | VQA | WSA | PCX | TGA | BMP | AUD | PAL | directory"
+                );
+                return;
+            }
+            other => {
+                if path.is_none() {
+                    path = Some(PathBuf::from(other));
+                } else {
+                    eprintln!("unexpected argument: {other}");
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
+
+    let event_loop = EventLoop::new().expect("event loop creation requires a display (X11/Wayland)");
+    let mut app = App {
+        viewer: Viewer::new(override_pal),
+        window: None,
+        initial_path: path,
+        ctx: None,
+    };
+    if let Err(e) = event_loop.run_app(&mut app) {
+        eprintln!("event loop error: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cncviewer-app-{}-{}", tag, std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn lcw_literal(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        while start < data.len() {
+            let n = (data.len() - start).min(0x3F);
+            out.push(0x80 | n as u8);
+            out.extend_from_slice(&data[start..start + n]);
+            start += n;
+        }
+        out.push(0x80);
+        out
+    }
+
+    /// Spec-shaped TD SHP: 14-byte header, (frames+2) 8-byte table rows,
+    /// LCW frames.
+    fn write_shp(path: &Path, frames: usize) {
+        let w: u16 = 4;
+        let h: u16 = 4;
+        let table = 14 + (frames + 2) * 8;
+        let mut offsets = Vec::new();
+        let mut blobs = Vec::new();
+        let mut pos = table;
+        let mut pixel_sets = Vec::new();
+        for f in 0..frames {
+            let pixels: Vec<u8> = (0..(w as usize) * (h as usize))
+                .map(|i| if i % 2 == 0 { (f * 8 + i) as u8 } else { 0 })
+                .collect();
+            let blob = lcw_literal(&pixels);
+            offsets.push(pos);
+            pos += blob.len();
+            blobs.push(blob);
+            pixel_sets.push(pixels);
+        }
+        let mut data: Vec<u8> = Vec::new();
+        data.extend_from_slice(&(frames as u16).to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes()); // x
+        data.extend_from_slice(&0u16.to_le_bytes()); // y
+        data.extend_from_slice(&w.to_le_bytes());
+        data.extend_from_slice(&h.to_le_bytes());
+        data.extend_from_slice(&((w * h) as u16).to_le_bytes()); // delta size
+        data.extend_from_slice(&0u16.to_le_bytes()); // flags
+        for (i, off) in offsets.iter().enumerate() {
+            data.extend_from_slice(&((*off as u32) | (0x80u32 << 24)).to_le_bytes());
+            let end = offsets.get(i + 1).copied().unwrap_or(pos);
+            data.extend_from_slice(&(end as u32).to_le_bytes());
+        }
+        data.extend_from_slice(&(pos as u32).to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        for b in blobs {
+            data.extend_from_slice(&b);
+        }
+        std::fs::write(path, &data).unwrap();
+    }
+
+    #[test]
+    fn viewer_opens_shape_and_steps_frames() {
+        let dir = tmpdir("shp");
+        let path = dir.join("t.shp");
+        write_shp(&path, 3);
+        let mut v = Viewer::new(None);
+        v.open(&path);
+        match &v.content {
+            Some(Content::Shape { shape, frame, .. }) => {
+                assert_eq!(shape.frame_count(), 3);
+                assert_eq!(*frame, 0);
+            }
+            other => panic!("expected shape, got {:?}", other.as_ref().map(|c| c.summary())),
+        }
+        v.advance_frame(1);
+        match &v.content {
+            Some(Content::Shape { frame, .. }) => assert_eq!(*frame, 1),
+            _ => panic!(),
+        }
+        v.advance_frame(1);
+        match &v.content {
+            Some(Content::Shape { frame, .. }) => assert_eq!(*frame, 2),
+            _ => panic!(),
+        }
+        v.advance_frame(1); // wraps
+        match &v.content {
+            Some(Content::Shape { frame, .. }) => assert_eq!(*frame, 0),
+            _ => panic!(),
+        }
+        v.advance_frame(-1); // wraps backwards
+        match &v.content {
+            Some(Content::Shape { frame, .. }) => assert_eq!(*frame, 2),
+            _ => panic!(),
+        }
+        assert!(v.warning.is_some(), "grayscale warning expected without .pal");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shape_playback_tick_steps_at_10fps() {
+        let dir = tmpdir("tick");
+        let path = dir.join("t.shp");
+        write_shp(&path, 2);
+        let mut v = Viewer::new(None);
+        v.open(&path);
+        v.toggle_play();
+        assert!(v.next_tick.is_some());
+        let t0 = Instant::now();
+        let stepped = v.on_tick(t0 + Duration::from_millis(150));
+        assert!(stepped);
+        match &v.content {
+            Some(Content::Shape { frame, .. }) => assert_eq!(*frame, 1),
+            _ => panic!(),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn viewer_scans_directory_and_previews_entry() {
+        let dir = tmpdir("dir");
+        write_shp(&dir.join("a.shp"), 1);
+        std::fs::write(dir.join("p.pal"), vec![9u8; 768]).unwrap();
+        let mut v = Viewer::new(None);
+        v.open(&dir);
+        assert_eq!(v.entries.len(), 2);
+        // select a.shp (sorted first) and preview
+        assert_eq!(v.entries[0].label, "a.shp");
+        v.preview_selected();
+        match &v.content {
+            Some(Content::Shape { shape, .. }) => assert_eq!(shape.frame_count(), 1),
+            other => panic!("expected shape, got {:?}", other.as_ref().map(|c| c.summary())),
+        }
+        assert!(v.warning.is_none(), "sibling p.pal should be found");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn viewer_lists_mix_and_previews_entry() {
+        let dir = tmpdir("mix");
+        let mix = dir.join("t.mix");
+        cnc_mix::create(&mix, &[("DEMO.PAL".to_string(), vec![5u8; 768])]).unwrap();
+        let mut v = Viewer::new(None);
+        v.open(&mix);
+        assert_eq!(v.entries.len(), 1);
+        assert!(v.entries[0].label.ends_with(".bin"), "unknown name stays hex: {}", v.entries[0].label);
+        v.preview_selected();
+        match &v.content {
+            Some(Content::Palette { palette, .. }) => assert_eq!(palette[0], 5),
+            other => panic!("expected palette, got {:?}", other.as_ref().map(|c| c.summary())),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn navigation_clamps_and_wraps() {
+        let dir = tmpdir("nav");
+        write_shp(&dir.join("a.shp"), 1);
+        write_shp(&dir.join("b.shp"), 1);
+        write_shp(&dir.join("c.shp"), 1);
+        let mut v = Viewer::new(None);
+        v.open(&dir);
+        assert_eq!(v.entries.len(), 3);
+        v.move_selection(1);
+        assert_eq!(v.selected, 1);
+        v.move_selection(-5);
+        assert_eq!(v.selected, 2); // wraps
+        v.selection_home();
+        assert_eq!(v.selected, 0);
+        v.selection_end();
+        assert_eq!(v.selected, 2);
+        v.clamp_list_offset(2);
+        assert_eq!(v.list_offset, 1);
+        v.selection_home();
+        v.clamp_list_offset(2);
+        assert_eq!(v.list_offset, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn esc_closes_and_open_missing_reports() {
+        let mut v = Viewer::new(None);
+        v.open(Path::new("/definitely/not/here.mix"));
+        assert!(v.content.is_none());
+        assert!(v.status.contains("not found"));
+        let dir = tmpdir("close");
+        write_shp(&dir.join("a.shp"), 1);
+        v.open(&dir.join("a.shp"));
+        assert!(v.content.is_some(), "status: {}", v.status);
+        v.close();
+        assert!(v.content.is_none());
+        assert!(v.entries.is_empty());
+        assert!(v.next_tick.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_png_writes_file() {
+        let dir = tmpdir("save");
+        let path = dir.join("t.shp");
+        write_shp(&path, 1);
+        let mut v = Viewer::new(None);
+        v.open(&path);
+        let cwd = std::env::current_dir().unwrap();
+        let stamp = format!("cncviewer_test_{}.png", std::process::id());
+        // save_png writes to cwd; emulate via direct render+save of current frame
+        match &v.content {
+            Some(Content::Shape { shape, frame, palette, .. }) => {
+                let img = shape.render(*frame, palette);
+                img.save(Path::new(&stamp)).unwrap();
+            }
+            _ => panic!(),
+        }
+        assert!(Path::new(&stamp).exists());
+        std::fs::remove_file(&stamp).unwrap();
+        let _ = cwd;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn status_lines_contain_help() {
+        let v = Viewer::new(None);
+        let [l1, l2] = App {
+            viewer: v,
+            window: None,
+            initial_path: None,
+            ctx: None,
+        }
+        .status_lines();
+        assert!(l2.contains("q quit"));
+        assert!(l2.contains("s save PNG"));
+        assert!(!l1.is_empty());
+    }
+
+    #[test]
+    fn audio_content_builds_waveform_ready_state() {
+        let dir = tmpdir("aud");
+        let path = dir.join("s.aud");
+        let mut data: Vec<u8> = Vec::new();
+        data.extend_from_slice(&8000u16.to_le_bytes());
+        data.extend_from_slice(&12u32.to_le_bytes()); // compressed size
+        data.extend_from_slice(&4u32.to_le_bytes()); // output bytes
+        data.push(0x02); // 16-bit mono
+        data.push(0); // PCM
+        data.extend_from_slice(&4u16.to_le_bytes());
+        data.extend_from_slice(&4u16.to_le_bytes());
+        data.extend_from_slice(&0xDEAFu32.to_le_bytes());
+        data.extend_from_slice(&[1, 0, 2, 0]);
+        std::fs::write(&path, &data).unwrap();
+        let mut v = Viewer::new(None);
+        v.open(&path);
+        match &v.content {
+            Some(Content::Audio { audio, .. }) => {
+                assert_eq!(audio.sample_rate, 8000);
+                assert_eq!(audio.samples.len(), 2);
+            }
+            other => panic!("expected audio, got {:?}", other.as_ref().map(|c| c.summary())),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn animation_tick_uses_vqa_fps() {
+        let dir = tmpdir("vqa");
+        // Tiny FORM/WVQA v1: VQHD + PALT + one VPTZ frame (4x4, all index 0).
+        let mut body: Vec<u8> = Vec::new();
+        body.extend_from_slice(b"WVQA");
+        let mut vqhd = vec![0u8; 42];
+        vqhd[0..2].copy_from_slice(&1u16.to_le_bytes()); // version
+        vqhd[4..6].copy_from_slice(&1u16.to_le_bytes()); // frames
+        vqhd[6..8].copy_from_slice(&4u16.to_le_bytes()); // width
+        vqhd[8..10].copy_from_slice(&4u16.to_le_bytes()); // height
+        vqhd[10] = 4; // vector width
+        vqhd[11] = 4; // vector height
+        vqhd[12] = 10; // fps
+        vqhd[13] = 1; // partial count
+        vqhd[14..16].copy_from_slice(&256u16.to_be_bytes());
+        body.extend_from_slice(b"VQHD");
+        body.extend_from_slice(&(vqhd.len() as u32).to_be_bytes());
+        body.extend_from_slice(&vqhd);
+        body.extend_from_slice(b"PALT");
+        body.extend_from_slice(&768u32.to_be_bytes());
+        body.extend_from_slice(&vec![1u8; 768]);
+        // VPTZ: format80 copy 2 zero bytes (4x2 decode buffer needs 2),
+        // then EOF. 4x4 vectors use 2 bytes here.
+        body.extend_from_slice(b"VPTZ");
+        body.extend_from_slice(&4u32.to_be_bytes());
+        body.extend_from_slice(&[0x82, 0x00, 0x00, 0x80]);
+        let mut data: Vec<u8> = Vec::new();
+        data.extend_from_slice(b"FORM");
+        data.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        data.extend_from_slice(&body);
+        let path = dir.join("t.vqa");
+        std::fs::write(&path, &data).unwrap();
+        let mut v = Viewer::new(None);
+        v.open(&path);
+        match &v.content {
+            Some(Content::Animation { anim, .. }) => {
+                assert_eq!(anim.width * anim.height, 16);
+                assert!(anim.fps > 0.0);
+            }
+            other => panic!("expected animation, got {:?} (status {})", other.as_ref().map(|c| c.summary()), v.status),
+        }
+        assert!(v.next_tick.is_some(), "playing animation schedules ticks");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

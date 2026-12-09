@@ -1,0 +1,11 @@
+[package]
+name = "cnc-vqa"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Westwood VQA video and WSA animation decoders"
+
+[dependencies]
+cnc-imaging = { path = "../imaging" }
+cnc_lcw = { path = "../../../CnCRemasteredRustMigration/rust/cnc_lcw" }
+cnc-aud = { path = "../aud" }

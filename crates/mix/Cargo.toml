@@ -1,0 +1,14 @@
+[package]
+name = "cnc-mix"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "MIX archive list/extract/create plus C&C Remastered install discovery"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+cnc_crc = { path = "../../../CnCRemasteredRustMigration/rust/cnc_crc" }
+cnc_pkstraw = { path = "../../../CnCRemasteredRustMigration/rust/cnc_pkstraw" }
+cnc_blwstraw = { path = "../../../CnCRemasteredRustMigration/rust/cnc_blwstraw" }

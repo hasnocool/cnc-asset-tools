@@ -1,0 +1,12 @@
+[package]
+name = "cnc-imaging"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "RGBA image buffers, palette application, TGA/BMP/PPM/PNG writers, TGA/PCX readers"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+png = "0.17"

@@ -1,0 +1,11 @@
+[package]
+name = "cnc-shp"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Tiberian Dawn / Red Alert SHP shape decoder and renderer"
+
+[dependencies]
+cnc-imaging = { path = "../imaging" }
+cnc_lcw = { path = "../../../CnCRemasteredRustMigration/rust/cnc_lcw" }
+cnc_palette = { path = "../../../CnCRemasteredRustMigration/rust/cnc_palette" }

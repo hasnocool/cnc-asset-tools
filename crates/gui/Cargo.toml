@@ -1,0 +1,19 @@
+[package]
+name = "cnc-asset-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "winit asset viewer: MIX browser, SHP animation, VQA/WSA playback, image preview"
+
+[[bin]]
+name = "cncviewer"
+path = "src/main.rs"
+
+[dependencies]
+cnc-imaging = { path = "../imaging" }
+cnc-shp = { path = "../shp" }
+cnc-mix = { path = "../mix" }
+cnc-aud = { path = "../aud" }
+cnc-vqa = { path = "../vqa" }
+winit = "0.30"
+softbuffer = "0.4"

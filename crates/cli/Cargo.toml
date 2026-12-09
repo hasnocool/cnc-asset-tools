@@ -1,0 +1,18 @@
+[package]
+name = "cnc-asset-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI for MIX archives, SHP shapes, AUD audio, VQA/WSA video, PCX/TGA images, install discovery"
+
+[[bin]]
+name = "cncassets"
+path = "src/main.rs"
+
+[dependencies]
+cnc-imaging = { path = "../imaging" }
+cnc-shp = { path = "../shp" }
+cnc-mix = { path = "../mix" }
+cnc-aud = { path = "../aud" }
+cnc-vqa = { path = "../vqa" }
+cnc_palette = { path = "../../../CnCRemasteredRustMigration/rust/cnc_palette" }

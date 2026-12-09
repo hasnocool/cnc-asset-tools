@@ -1,0 +1,8 @@
+[package]
+name = "cnc-aud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Westwood AUD audio decoder (PCM, Westwood ADPCM 2/3/4-bit, IMA) with WAV writer"
+
+[dependencies]

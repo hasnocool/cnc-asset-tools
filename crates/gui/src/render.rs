@@ -1,0 +1,465 @@
+//! Framebuffer rendering: pixel blits (nearest, fit, checkerboard), text,
+//! and the top status/list/preview layout.
+
+use crate::content::{AssetKind, Content, ListEntry};
+use crate::font;
+
+/// RGB u32 in softbuffer layout: 0x00RRGGBB.
+pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+}
+
+/// Simple 2D pixel canvas over a `Vec<u32>`.
+pub struct Canvas {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u32>,
+}
+
+impl Canvas {
+    pub fn new(width: usize, height: usize) -> Canvas {
+        Canvas {
+            width: width.max(1),
+            height: height.max(1),
+            pixels: vec![0; width.max(1) * height.max(1)],
+        }
+    }
+
+    pub fn clear(&mut self, color: u32) {
+        self.pixels.fill(color);
+    }
+
+    pub fn px(&mut self, x: i64, y: i64, color: u32) {
+        if x < 0 || y < 0 {
+            return;
+        }
+        let (x, y) = (x as usize, y as usize);
+        if x < self.width && y < self.height {
+            let idx = y * self.width + x;
+            self.pixels[idx] = color;
+        }
+    }
+
+    pub fn hline(&mut self, x0: i64, x1: i64, y: i64, color: u32) {
+        for x in x0.min(x1)..=x1.max(x0) {
+            self.px(x, y, color);
+        }
+    }
+
+    pub fn vline(&mut self, x: i64, y0: i64, y1: i64, color: u32) {
+        for y in y0.min(y1)..=y1.max(y0) {
+            self.px(x, y, color);
+        }
+    }
+
+    pub fn rect_fill(&mut self, x0: i64, y0: i64, w: i64, h: i64, color: u32) {
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                self.px(x, y, color);
+            }
+        }
+    }
+
+    pub fn text(&mut self, x: i64, y: i64, s: &str, color: u32) {
+        let mut cx = x;
+        for ch in s.bytes() {
+            let g = font::glyph(ch);
+            for (row, &bits) in g.iter().enumerate() {
+                for bit in 0..8 {
+                    if bits & (0x80 >> bit) != 0 {
+                        self.px(cx + bit as i64, y + row as i64, color);
+                    }
+                }
+            }
+            cx += font::GLYPH_W as i64;
+        }
+    }
+
+    pub fn text_size(s: &str) -> (i64, i64) {
+        (
+            s.len() as i64 * font::GLYPH_W as i64,
+            font::GLYPH_H as i64,
+        )
+    }
+
+    /// Blit an RGBA image with nearest-neighbor scaling into
+    /// `(dx,dy,dw,dh)`, over a checkerboard for alpha transparency.
+    pub fn blit_image(
+        &mut self,
+        rgba: &[u8],
+        iw: u32,
+        ih: u32,
+        dx: i64,
+        dy: i64,
+        dw: i64,
+        dh: i64,
+    ) {
+        if iw == 0 || ih == 0 || dw <= 0 || dh <= 0 {
+            return;
+        }
+        // Checkerboard behind the whole destination rect.
+        let sq = 8i64;
+        for y in dy..dy + dh {
+            for x in dx..dx + dw {
+                let checker =
+                    ((x - dx) / sq + (y - dy) / sq) % 2 == 0;
+                let c = if checker { rgb(70, 70, 70) } else { rgb(40, 40, 40) };
+                self.px(x, y, c);
+            }
+        }
+        let (iu, ihu) = (iw as i64, ih as i64);
+        for y in 0..dh {
+            let sy = (y * ihu / dh).min(ihu - 1);
+            for x in 0..dw {
+                let sx = (x * iu / dw).min(iu - 1);
+                let o = ((sy * iu + sx) * 4) as usize;
+                if o + 3 >= rgba.len() {
+                    continue;
+                }
+                let a = rgba[o + 3];
+                if a == 0 {
+                    continue; // checkerboard shows through
+                }
+                let (r, g, b) = (rgba[o], rgba[o + 1], rgba[o + 2]);
+                let c = if a == 255 {
+                    rgb(r, g, b)
+                } else {
+                    // Blend over checkerboard approximation: treat bg as mid gray.
+                    let bg = if ((x / sq + y / sq) % 2 == 0) { 70 } else { 40 };
+                    let blend = |fg: u8| {
+                        ((fg as u32 * a as u32 + bg * (255 - a as u32)) / 255) as u8
+                    };
+                    rgb(blend(r), blend(g), blend(b))
+                };
+                self.px(dx + x, dy + y, c);
+            }
+        }
+    }
+
+    /// Draw a monophonic waveform from interleaved i16 samples into a rect.
+    pub fn waveform(&mut self, samples: &[i16], channels: u8, x0: i64, y0: i64, w: i64, h: i64, color: u32) {
+        if w <= 2 || h <= 2 || samples.is_empty() {
+            return;
+        }
+        // Peak per column.
+        let n = samples.len();
+        let mid = y0 + h / 2;
+        for col in 0..w {
+            let start = (col as usize * n / w as usize).min(n.saturating_sub(1));
+            let end = (((col + 1) as usize * n / w as usize).max(start + 1)).min(n);
+            let mut peak: i32 = 0;
+            // Downsample across channels: use the max magnitude of any channel
+            // in this span.
+            for s in &samples[start..end] {
+                let m = (*s as i32).abs();
+                if m > peak {
+                    peak = m;
+                }
+            }
+            let amp = (peak as i64 * (h / 2) / 32768).max(1);
+            self.vline(x0 + col, mid - amp, mid + amp, color);
+        }
+        self.hline(x0, x0 + w, mid, rgb(90, 90, 90));
+        let _ = channels;
+    }
+
+    /// Draw a 16x16 grid of palette colors.
+    pub fn palette_grid(&mut self, palette: &[u8; 768], x0: i64, y0: i64) {
+        let cell = 12i64;
+        for i in 0..256usize {
+            let (cx, cy) = (i % 16, i / 16);
+            let (r, g, b) = (palette[i * 3], palette[i * 3 + 1], palette[i * 3 + 2]);
+            self.rect_fill(
+                x0 + cx as i64 * cell,
+                y0 + cy as i64 * cell,
+                cell,
+                cell,
+                rgb(r, g, b),
+            );
+        }
+    }
+}
+
+/// Layout geometry.
+pub struct Layout {
+    pub width: i64,
+    pub height: i64,
+    pub top_h: i64,
+    pub list_w: i64,
+    pub list_x: i64,
+    pub list_y: i64,
+    pub list_w_rows: usize,
+    pub list_h_rows: usize,
+    pub prev_x: i64,
+    pub prev_y: i64,
+    pub prev_w: i64,
+    pub prev_h: i64,
+}
+
+pub const ROW_H: i64 = font::GLYPH_H as i64 + 2;
+
+impl Layout {
+    pub fn new(width: i64, height: i64) -> Layout {
+        let top_h = 2 * (font::GLYPH_H as i64 + 2);
+        let list_w = (width / 3).clamp(160, 400);
+        let list_x = 0;
+        let list_y = top_h;
+        let list_h = height - top_h;
+        let rows_w = ((list_w - 8) / font::GLYPH_W as i64).max(8) as usize;
+        let rows_h = ((list_h - 4) / ROW_H).max(1) as usize;
+        Layout {
+            width,
+            height,
+            top_h,
+            list_w,
+            list_x,
+            list_y,
+            list_w_rows: rows_w,
+            list_h_rows: rows_h,
+            prev_x: list_w + 4,
+            prev_y: top_h as i64 + 4,
+            prev_w: (width - list_w - 8).max(1),
+            prev_h: (height - top_h - 8).max(1),
+        }
+    }
+}
+
+pub const COLOR_BG: u32 = rgb(24, 24, 28);
+pub const COLOR_TOP: u32 = rgb(36, 36, 44);
+pub const COLOR_TEXT: u32 = rgb(220, 220, 220);
+pub const COLOR_DIM: u32 = rgb(140, 140, 150);
+pub const COLOR_SEL: u32 = rgb(60, 90, 160);
+pub const COLOR_WARN: u32 = rgb(230, 180, 60);
+pub const COLOR_WAVE: u32 = rgb(90, 220, 120);
+pub const COLOR_BORDER: u32 = rgb(70, 70, 80);
+
+/// Draw top status lines.
+pub fn draw_status(canvas: &mut Canvas, layout: &Layout, lines: [&str; 2]) {
+    canvas.rect_fill(0, 0, layout.width, layout.top_h, COLOR_TOP);
+    canvas.hline(0, layout.width, layout.top_h, COLOR_BORDER);
+    canvas.text(4, 2, lines[0], COLOR_TEXT);
+    canvas.text(4, font::GLYPH_H as i64 + 4, lines[1], COLOR_DIM);
+}
+
+/// Draw the left list panel with the given scroll offset.
+pub fn draw_list(
+    canvas: &mut Canvas,
+    layout: &Layout,
+    entries: &[ListEntry],
+    selected: usize,
+    offset: usize,
+) {
+    canvas.rect_fill(layout.list_x, layout.list_y, layout.list_w, layout.height - layout.list_y, COLOR_BG);
+    canvas.vline(layout.list_w, layout.list_y, layout.height, COLOR_BORDER);
+    if entries.is_empty() {
+        canvas.text(layout.list_x + 4, layout.list_y + 4, "(empty)", COLOR_DIM);
+        return;
+    }
+    let max_rows = layout.list_h_rows;
+    for (vi, idx, entry) in entries
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(max_rows)
+        .map(|(i, e)| (i - offset, i, e))
+    {
+        let y = layout.list_y + 2 + vi as i64 * ROW_H;
+        let sel = idx == selected;
+        if sel {
+            canvas.rect_fill(layout.list_x + 1, y - 1, layout.list_w - 2, ROW_H as i64, COLOR_SEL);
+        }
+        let kind_tag = if entry.mix_id.is_some() && entry.kind == AssetKind::Unknown {
+            "?".to_string()
+        } else {
+            entry.kind.label().to_string()
+        };
+        let text = format!("{:>3} {:4} {}", idx + 1, kind_tag, entry.label);
+        let text = truncate_to_width(&text, layout.list_w_rows);
+        canvas.text(layout.list_x + 4, y + 1, &text, if sel { COLOR_TEXT } else { COLOR_DIM });
+    }
+}
+
+fn truncate_to_width(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{cut}\u{2026}")
+    }
+}
+
+/// Draw the preview panel border and the content.
+pub fn draw_preview(canvas: &mut Canvas, layout: &Layout, content: Option<&Content>) {
+    canvas.rect_fill(
+        layout.prev_x - 2,
+        layout.prev_y - 2,
+        layout.prev_w + 4,
+        layout.prev_h + 4,
+        COLOR_BG,
+    );
+    canvas.rect_outline(layout.prev_x - 2, layout.prev_y - 2, layout.prev_w + 4, layout.prev_h + 4);
+    let content = match content {
+        Some(c) => c,
+        None => {
+            canvas.text(layout.prev_x + 8, layout.prev_y + 8, "no file loaded", COLOR_DIM);
+            return;
+        }
+    };
+    match content {
+        Content::Image { image, .. } => {
+            let (dw, dh) = fit_size(image.width as i64, image.height as i64, layout.prev_w, layout.prev_h);
+            canvas.blit_image(
+                &image.rgba,
+                image.width,
+                image.height,
+                layout.prev_x + (layout.prev_w - dw) / 2,
+                layout.prev_y + (layout.prev_h - dh) / 2,
+                dw,
+                dh,
+            );
+        }
+        Content::Shape { shape, frame, palette, .. } => {
+            let img = shape.render(*frame, palette);
+            let (dw, dh) = fit_size(img.width as i64, img.height as i64, layout.prev_w, layout.prev_h);
+            canvas.blit_image(
+                &img.rgba,
+                img.width,
+                img.height,
+                layout.prev_x + (layout.prev_w - dw) / 2,
+                layout.prev_y + (layout.prev_h - dh) / 2,
+                dw,
+                dh,
+            );
+        }
+        Content::Animation { anim, frame, palette, .. } => {
+            if let Some(f) = anim.frames.get(*frame) {
+                // Render just this frame: reuse render_rgba but only keep the
+                // frame we need to avoid decoding all frames repeatedly.
+                let frame_pal = anim
+                    .frame_palette(*frame, Some(*palette))
+                    .unwrap_or(*palette);
+                let mut rgba = vec![0u8; (anim.width * anim.height * 4) as usize];
+                for (i, &idx) in f.iter().enumerate().take(rgba.len() / 4) {
+                    let o = i * 4;
+                    rgba[o] = frame_pal[idx as usize * 3];
+                    rgba[o + 1] = frame_pal[idx as usize * 3 + 1];
+                    rgba[o + 2] = frame_pal[idx as usize * 3 + 2];
+                    rgba[o + 3] = 255;
+                }
+                let (dw, dh) = fit_size(anim.width as i64, anim.height as i64, layout.prev_w, layout.prev_h);
+                canvas.blit_image(
+                    &rgba,
+                    anim.width,
+                    anim.height,
+                    layout.prev_x + (layout.prev_w - dw) / 2,
+                    layout.prev_y + (layout.prev_h - dh) / 2,
+                    dw,
+                    dh,
+                );
+            }
+        }
+        Content::Audio { audio, .. } => {
+            canvas.text(layout.prev_x + 8, layout.prev_y + 8, "waveform:", COLOR_DIM);
+            canvas.waveform(
+                &audio.samples,
+                audio.channels,
+                layout.prev_x + 8,
+                layout.prev_y + 24,
+                layout.prev_w - 16,
+                layout.prev_h - 32,
+                COLOR_WAVE,
+            );
+        }
+        Content::Palette { palette, .. } => {
+            canvas.palette_grid(palette, layout.prev_x + 8, layout.prev_y + 8);
+        }
+    }
+}
+
+trait RectOutline {
+    fn rect_outline(&mut self, x0: i64, y0: i64, w: i64, h: i64);
+}
+
+impl RectOutline for Canvas {
+    fn rect_outline(&mut self, x0: i64, y0: i64, w: i64, h: i64) {
+        self.hline(x0, x0 + w, y0, COLOR_BORDER);
+        self.hline(x0, x0 + w, y0 + h, COLOR_BORDER);
+        self.vline(x0, y0, y0 + h, COLOR_BORDER);
+        self.vline(x0 + w, y0, y0 + h, COLOR_BORDER);
+    }
+}
+
+/// Largest (dw,dh) with the source aspect that fits in (max_w,max_h).
+pub fn fit_size(iw: i64, ih: i64, max_w: i64, max_h: i64) -> (i64, i64) {
+    if iw <= 0 || ih <= 0 {
+        return (1, 1);
+    }
+    let scale = (max_w as f64 / iw as f64).min(max_h as f64 / ih as f64);
+    let scale = if scale > 1.0 { scale.floor().max(1.0) } else { scale };
+    let dw = ((iw as f64 * scale) as i64).clamp(1, max_w.max(1));
+    let dh = ((ih as f64 * scale) as i64).clamp(1, max_h.max(1));
+    (dw, dh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_size_preserves_aspect_and_fits() {
+        assert_eq!(fit_size(100, 50, 200, 200), (200, 100));
+        assert_eq!(fit_size(400, 200, 100, 100), (100, 50));
+        assert_eq!(fit_size(50, 100, 300, 90), (45, 90));
+        // Integer upscale for small sprites
+        assert_eq!(fit_size(8, 8, 100, 100), (96, 96));
+        assert_eq!(fit_size(0, 0, 100, 100), (1, 1));
+    }
+
+    #[test]
+    fn canvas_px_clips() {
+        let mut c = Canvas::new(4, 4);
+        c.px(-1, 0, 1);
+        c.px(0, -1, 1);
+        c.px(4, 0, 1);
+        c.px(0, 4, 1);
+        c.px(2, 2, rgb(1, 2, 3));
+        assert_eq!(c.pixels[2 * 4 + 2], rgb(1, 2, 3));
+        assert_eq!(c.pixels.iter().filter(|&&p| p == 0).count(), 15);
+    }
+
+    #[test]
+    fn text_draws_and_measures() {
+        let mut c = Canvas::new(80, 20);
+        c.text(0, 0, "Hi", COLOR_TEXT);
+        let (w, h) = Canvas::text_size("Hi");
+        assert_eq!((w, h), (16, 8));
+        assert!(c.pixels.iter().any(|&p| p == COLOR_TEXT));
+    }
+
+    #[test]
+    fn blit_image_checkerboard_and_pixels() {
+        let mut c = Canvas::new(20, 20);
+        let mut rgba = vec![0u8; 2 * 2 * 4];
+        rgba[0..4].copy_from_slice(&[255, 0, 0, 255]);
+        c.blit_image(&rgba, 2, 2, 5, 5, 10, 10);
+        assert_eq!(c.pixels[5 * 20 + 5], rgb(255, 0, 0));
+        // Some checkerboard pixel present
+        assert!(c.pixels.contains(&rgb(70, 70, 70)));
+    }
+
+    #[test]
+    fn waveform_draws_something() {
+        let mut c = Canvas::new(100, 60);
+        let samples: Vec<i16> = (0..1000).map(|i| (i as f32 * 0.1).sin() as i16 * 30000).collect();
+        c.waveform(&samples, 1, 5, 5, 90, 50, COLOR_WAVE);
+        assert!(c.pixels.iter().any(|&p| p == COLOR_WAVE));
+    }
+
+    #[test]
+    fn layout_rows_are_sane() {
+        let l = Layout::new(640, 480);
+        assert!(l.list_h_rows >= 1);
+        assert!(l.prev_w > 0 && l.prev_h > 0);
+        assert!(l.list_w >= 160);
+    }
+}

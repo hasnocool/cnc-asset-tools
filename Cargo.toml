@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/vqa", "crates/aud", "crates/mix", "crates/imaging", "crates/shp", "crates/cli", "crates/deps", "crates/depcli", "crates/depgui", "crates/gui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.80"
+
+[profile.release]
+lto = "thin"
