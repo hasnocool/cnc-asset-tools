@@ -172,6 +172,23 @@ fn le_u32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
+fn shp_layout_plausible(bytes: &[u8], frames: usize) -> bool {
+    let table_end = match 14usize.checked_add((frames + 2) * 8) {
+        Some(v) if v <= bytes.len() => v,
+        _ => return false,
+    };
+    for i in 0..frames {
+        let o = 14 + i * 8;
+        let v = le_u32(bytes, o);
+        let fmt = (v >> 24) as u8;
+        let off = (v & 0x00FF_FFFF) as usize;
+        if !matches!(fmt, 0x80 | 0x40 | 0x20) || off < table_end || off >= bytes.len() {
+            return false;
+        }
+    }
+    true
+}
+
 fn sniff(bytes: &[u8], hint_name: &str) -> Kind {
     let hint = hint_name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
@@ -250,7 +267,7 @@ fn sniff(bytes: &[u8], hint_name: &str) -> Kind {
                     }
                 }
             }
-            if 14 + (frames + 2) * 8 <= bytes.len() {
+            if shp_layout_plausible(bytes, frames) {
                 return Kind::Shp;
             }
         }
@@ -858,6 +875,12 @@ mod tests {
         shpb[0..2].copy_from_slice(&1u16.to_le_bytes());
         shpb[6..8].copy_from_slice(&4u16.to_le_bytes());
         shpb[8..10].copy_from_slice(&4u16.to_le_bytes());
+        let table = 14 + 3 * 8;
+        shpb.extend_from_slice(&[0x90]);
+        shpb.extend_from_slice(&[1u8; 16]);
+        shpb.push(0x80);
+        let first = ((table as u32) | (0x80 << 24)).to_le_bytes();
+        shpb[14..18].copy_from_slice(&first);
         assert_eq!(sniff(&shpb, "x.shp"), Kind::Shp);
 
         assert_eq!(sniff(&[0u8; 768], "x.pal"), Kind::Pal);

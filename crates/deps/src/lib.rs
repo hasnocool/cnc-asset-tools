@@ -309,6 +309,26 @@ pub fn ini_filename_tokens(text: &str) -> Vec<String> {
 /// MIX's `u32 total size` field equals its own file size and must cover
 /// the index, so text/data files whose first bytes merely look nonzero
 /// are rejected.
+/// Structural SHP check: the `frames + 2` 8-byte entry table must fit and
+/// every frame row must carry a known compression code (0x80 LCW, 0x40 XOR
+/// base, 0x20 XOR chain) with an in-file offset.
+fn shp_layout_plausible(bytes: &[u8], frames: usize) -> bool {
+    let table_end = match 14usize.checked_add((frames + 2) * 8) {
+        Some(v) if v <= bytes.len() => v,
+        _ => return false,
+    };
+    for i in 0..frames {
+        let o = 14 + i * 8;
+        let v = u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        let fmt = (v >> 24) as u8;
+        let off = (v & 0x00FF_FFFF) as usize;
+        if !matches!(fmt, 0x80 | 0x40 | 0x20) || off < table_end || off >= bytes.len() {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn detect_kind(name: &str, bytes: &[u8]) -> NodeKind {
     let ext = Path::new(name)
         .extension()
@@ -414,7 +434,7 @@ pub fn detect_kind(name: &str, bytes: &[u8]) -> NodeKind {
                     }
                 }
             }
-            if 14 + (frames + 2) * 8 <= bytes.len() {
+            if shp_layout_plausible(bytes, frames) {
                 return NodeKind::Shape;
             }
         }
@@ -706,6 +726,11 @@ mod tests {
         shp[0..2].copy_from_slice(&1u16.to_le_bytes());
         shp[6..8].copy_from_slice(&4u16.to_le_bytes());
         shp[8..10].copy_from_slice(&4u16.to_le_bytes());
+        let table = 14 + 3 * 8;
+        shp[14..18].copy_from_slice(&((table as u32) | (0x80 << 24)).to_le_bytes());
+        shp.extend_from_slice(&[0x90]);
+        shp.extend_from_slice(&[1u8; 16]);
+        shp.push(0x80);
         assert_eq!(detect_kind("", &shp), NodeKind::Shape);
         let mut aud = vec![0u8; 16];
         aud[0..2].copy_from_slice(&22050u16.to_le_bytes());

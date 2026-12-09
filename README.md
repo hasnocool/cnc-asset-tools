@@ -20,7 +20,7 @@ Binaries (in `target/release/`):
 | `cncassets` | CLI: MIX list/extract/create/find, SHP info/render, AUD info/decode, VQA info/decode, WSA decode, image convert, inspect, install discovery |
 | `cncviewer` | GUI: MIX browser, SHP/WSA/VQA playback, PCX/TGA/BMP view, AUD waveform, PAL grid |
 | `cncdeps` | CLI: build/query/export the asset dependency graph |
-| `cncdepview` | GUI: interactive dependency graph (layered or spring, zoom/pan, search, filters) |
+| `cncdepview` | GUI: interactive dependency graph plus asset preview/playback (SHP/WSA/VQA/images, AUD waveforms with audio, palettes, MIX metadata) |
 
 ![cncdepview archive focus](docs/depview.png)
 
@@ -94,12 +94,19 @@ cncdepview td.json
 save current frame, Esc close, `q` quit; drag a file onto the window or pass
 it as the argument.
 
-`cncdepview`: arrows/WASD pan, `+`/`-` zoom, click select, `f` focus the
-selected node's neighbourhood, `n` cycle archives, `t`/`g` layered/spring
-layout, `k` cycle edge filter, `/` search (Enter jumps), `r` reset view, `q` quit. Big graphs open focused on the first
-archive at a readable zoom (press `n` to cycle archives); each layer wraps
-into a bounded grid (max 12 rows per column) and the view auto-fits. Headless
-`cncdepview graph.json --render out.png` writes the same canvas as a PNG.
+`cncdepview`: arrows/WASD pan, `+`/`-` zoom, click a node to select and
+preview it (metadata plus image, animation/video playback, audio waveform with
+playback, or palette swatches), `p` play/pause, `x` export the current still
+to `cncdepview_preview.png`, `Esc` close preview, `f` focus the selected
+node's neighbourhood, `n` cycle archives, `t`/`g` layered/spring layout, `k`
+cycle edge filter, `/` search (Enter jumps), `r` reset view, `q` quit. Big
+graphs open focused on the first archive at a readable zoom; each layer wraps
+into a bounded grid (max 12 rows per column) and the view auto-fits.
+
+Headless: `cncdepview graph.json --render out.png [--preview LABEL]
+[--preview-frame N]` writes the same canvas (including the preview panel) as a
+PNG; audio is muted in that mode. `--preview` matches a node label
+case-insensitively.
 
 ## Layout
 

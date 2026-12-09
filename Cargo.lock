@@ -230,8 +230,12 @@ dependencies = [
 name = "cnc-dep-viewer"
 version = "0.1.0"
 dependencies = [
+ "cnc-aud",
  "cnc-deps",
  "cnc-imaging",
+ "cnc-mix",
+ "cnc-shp",
+ "cnc-vqa",
  "softbuffer",
  "winit",
 ]

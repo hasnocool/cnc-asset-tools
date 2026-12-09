@@ -10,6 +10,10 @@ name = "cncdepview"
 path = "src/main.rs"
 
 [dependencies]
+cnc-vqa = { path = "../vqa" }
+cnc-aud = { path = "../aud" }
+cnc-shp = { path = "../shp" }
+cnc-mix = { path = "../mix" }
 cnc-imaging = { path = "../imaging" }
 cnc-deps = { path = "../deps" }
 winit = "0.30"

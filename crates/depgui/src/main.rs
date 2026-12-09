@@ -6,12 +6,15 @@
 //! `f` focus one-hop neighbourhood, `t` layered, `g` spring, `k` cycle edge
 //! filter, `/` search, `q` quit, `r` reset view.
 mod font;
+mod preview;
 
 use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Instant;
 
 use cnc_deps::{EdgeKind, Graph, NodeKind, ScanOptions};
+use preview::{AudioTrack, Media, Preview};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -51,12 +54,14 @@ struct View {
     dragging: bool,
     drag_from: (f32, f32),
     drag_moved: bool,
+    /// Decoded asset for the selected node (metadata + view/playback).
+    preview: Option<Preview>,
 }
 
 fn arg_path() -> Option<String> {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        if a == "--render" {
+        if a == "--render" || a == "--preview" || a == "--preview-frame" {
             args.next();
             continue;
         }
@@ -127,6 +132,7 @@ impl View {
             dragging: false,
             drag_from: (0.0, 0.0),
             drag_moved: false,
+            preview: None,
         };
         if n > 200 {
             v.focus = true;
@@ -164,8 +170,18 @@ impl View {
             archives[(cur + 1) % archives.len()]
         };
         self.selected = Some(next);
+        self.preview = Some(Preview::load(&self.graph, next));
         self.focus = true;
         self.rebuild_view();
+    }
+
+    fn set_selection(&mut self, hit: Option<usize>) {
+        self.selected = hit;
+        self.preview = hit.map(|i| Preview::load(&self.graph, i));
+    }
+
+    fn preview_panel_width(&self) -> usize {
+        (self.viewport.0 as usize / 2).clamp(320, 560)
     }
 
     fn roots(&self) -> Vec<usize> {
@@ -563,6 +579,243 @@ impl Canvas {
     }
 }
 
+fn grayscale_pal() -> [u8; 768] {
+    let mut pal = [0u8; 768];
+    for i in 0..256 {
+        let v = i as u8;
+        pal[i * 3] = v;
+        pal[i * 3 + 1] = v;
+        pal[i * 3 + 2] = v;
+    }
+    pal
+}
+
+fn fit_into(iw: usize, ih: usize, aw: i64, ah: i64) -> (i64, i64, i64, i64) {
+    if iw == 0 || ih == 0 || aw <= 0 || ah <= 0 {
+        return (0, 0, 1, 1);
+    }
+    let scale = (aw as f64 / iw as f64).min(ah as f64 / ih as f64);
+    let dw = ((iw as f64 * scale) as i64).max(1);
+    let dh = ((ih as f64 * scale) as i64).max(1);
+    (dw, dh, (aw - dw) / 2, (ah - dh) / 2)
+}
+
+fn wrap_text(s: &str, cols: usize) -> Vec<String> {
+    let cols = cols.max(8);
+    let mut out = Vec::new();
+    let mut line = String::new();
+    for word in s.split_whitespace() {
+        if line.is_empty() {
+            line.push_str(word);
+        } else if line.chars().count() + 1 + word.chars().count() <= cols {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            out.push(std::mem::take(&mut line));
+            line.push_str(word);
+        }
+        while line.chars().count() > cols {
+            let mut cut = String::new();
+            for c in line.chars().take(cols) {
+                cut.push(c);
+            }
+            out.push(cut);
+            line = line.chars().skip(cols).collect();
+        }
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
+impl Canvas {
+    fn blit_image(&mut self, rgba: &[u8], iw: usize, ih: usize, dx: i64, dy: i64, dw: i64, dh: i64) {
+        if iw == 0 || ih == 0 || dw <= 0 || dh <= 0 {
+            return;
+        }
+        for yy in 0..dh {
+            let sy = ((yy * ih as i64) / dh) as usize;
+            for xx in 0..dw {
+                let sx = ((xx * iw as i64) / dw) as usize;
+                let o = (sy * iw + sx) * 4;
+                if o + 3 >= rgba.len() {
+                    continue;
+                }
+                let (r, g, b, a) = (rgba[o] as u32, rgba[o + 1] as u32, rgba[o + 2] as u32, rgba[o + 3] as u32);
+                let bg = if (((dx + xx) / 8 + (dy + yy) / 8) & 1) == 0 {
+                    0x00_20_20_28
+                } else {
+                    0x00_2A_2A_34
+                };
+                let c = if a == 0 {
+                    bg
+                } else if a == 255 {
+                    (r << 16) | (g << 8) | b
+                } else {
+                    let br = (bg >> 16) & 0xFF;
+                    let bgc = (bg >> 8) & 0xFF;
+                    let bb = bg & 0xFF;
+                    let mix = |f: u32, b0: u32| ((f * a + b0 * (255 - a)) / 255) & 0xFF;
+                    (mix(r, br) << 16) | (mix(g, bgc) << 8) | mix(b, bb)
+                };
+                self.px(dx + xx, dy + yy, c);
+            }
+        }
+    }
+
+    fn waveform(&mut self, samples: &[i16], dx: i64, dy: i64, dw: i64, dh: i64, color: u32) {
+        if samples.is_empty() || dw <= 0 || dh <= 0 {
+            return;
+        }
+        let step = (samples.len() as f64 / dw as f64).max(1.0);
+        let mid = dy + dh / 2;
+        for xx in 0..dw {
+            let start = (xx as f64 * step) as usize;
+            let end = (((xx + 1) as f64 * step) as usize).min(samples.len()).max(start + 1);
+            let mut lo = i32::MAX;
+            let mut hi = i32::MIN;
+            for &s in &samples[start..end.min(samples.len())] {
+                lo = lo.min(s as i32);
+                hi = hi.max(s as i32);
+            }
+            if lo == i32::MAX {
+                continue;
+            }
+            let y1 = mid - (hi as i64 * (dh / 2)) / 32768;
+            let y2 = mid - (lo as i64 * (dh / 2)) / 32768;
+            self.line(dx + xx, y1, dx + xx, y2.max(y1 + 1), color);
+        }
+    }
+}
+
+fn export_preview(v: &mut View) {
+    let path = "cncdepview_preview.png";
+    let res: Result<(), String> = match v.preview.as_ref() {
+        Some(p) => match &p.media {
+            Media::Image(img) => img
+                .save(std::path::Path::new(path))
+                .map_err(|e| e.to_string()),
+            Media::Anim { width, height, frames, frame, .. } => {
+                if frames.is_empty() {
+                    Err("no frames".into())
+                } else {
+                    let pal = p.palette_for(*frame).unwrap_or_else(grayscale_pal);
+                    let f = &frames[*frame % frames.len()];
+                    cnc_imaging::Image::from_indices(*width, *height, f, &pal, None)
+                        .save(std::path::Path::new(path))
+                        .map_err(|e| e.to_string())
+                }
+            }
+            Media::Palette(pal) => {
+                let mut rgba = Vec::with_capacity(256 * 4);
+                for i in 0..256 {
+                    rgba.push(pal[i * 3]);
+                    rgba.push(pal[i * 3 + 1]);
+                    rgba.push(pal[i * 3 + 2]);
+                    rgba.push(255);
+                }
+                cnc_imaging::Image::from_rgba(256, 1, rgba)
+                    .map_err(|e| format!("{e:?}"))
+                    .and_then(|img| img.save(std::path::Path::new(path)).map_err(|e| e.to_string()))
+            }
+            _ => Err("selected node has no still image to export".into()),
+        },
+        None => Err("nothing selected".into()),
+    };
+    v.status = match res {
+        Ok(()) => format!("wrote {path}"),
+        Err(e) => format!("export failed: {e}"),
+    };
+}
+
+fn draw_preview(canvas: &mut Canvas, v: &View) {
+    let Some(p) = &v.preview else { return };
+    let pw = v.preview_panel_width();
+    let x0 = canvas.w.saturating_sub(pw);
+    canvas.rect(x0 as i64, 0, pw as i64, canvas.h as i64, 0x00_14_14_1C);
+    canvas.outline(x0 as i64, 0, pw as i64, canvas.h as i64, 0x00_33_33_46);
+    let cols = (pw.saturating_sub(16)) / 8;
+    let mut y = 8i64;
+    canvas.text(x0 as i64 + 8, y, &p.title, 0x00_FF_FF_FF);
+    y += 14;
+    for line in &p.meta {
+        for chunk in wrap_text(line, cols) {
+            if y > canvas.h as i64 - 50 {
+                break;
+            }
+            canvas.text(x0 as i64 + 8, y, &chunk, 0x00_AA_AA_C6);
+            y += 10;
+        }
+    }
+    let ax = x0 as i64 + 8;
+    let ay = y + 6;
+    let aw = pw as i64 - 16;
+    let ah = canvas.h as i64 - ay - 26;
+    if aw <= 8 || ah <= 8 {
+        return;
+    }
+    canvas.outline(ax, ay, aw, ah, 0x00_2E_2E_40);
+    match &p.media {
+        Media::Image(img) => {
+            let (dw, dh, ox, oy) = fit_into(img.width as usize, img.height as usize, aw - 4, ah - 4);
+            canvas.blit_image(&img.rgba, img.width as usize, img.height as usize, ax + 2 + ox, ay + 2 + oy, dw, dh);
+        }
+        Media::Anim { width, height, frames, frame, fps, playing, .. } => {
+            if !frames.is_empty() {
+                let pal = p.palette_for(*frame).unwrap_or_else(grayscale_pal);
+                let img = cnc_imaging::Image::from_indices(*width, *height, &frames[*frame % frames.len()], &pal, None);
+                let (dw, dh, ox, oy) = fit_into(*width as usize, *height as usize, aw - 4, ah - 22);
+                canvas.blit_image(&img.rgba, img.width as usize, img.height as usize, ax + 2 + ox, ay + 2 + oy, dw, dh);
+                let line = format!(
+                    "frame {}/{}  {:.1} fps  {}",
+                    *frame + 1,
+                    frames.len(),
+                    fps,
+                    if *playing { "playing (p pause)" } else { "paused (p play)" }
+                );
+                canvas.text(ax + 2, ay + ah - 18, &line, 0x00_CC_CC_DD);
+            }
+        }
+        Media::Audio(track) => {
+            canvas.waveform(&track.samples, ax + 4, ay + 8, aw - 8, ah - 30, 0x00_66_DD_88);
+            let dur = track.samples.len() as f64
+                / (track.sample_rate as f64 * track.channels.max(1) as f64);
+            let line = format!(
+                "{} Hz  {} ch  {:.2}s  {}",
+                track.sample_rate,
+                track.channels,
+                dur,
+                if track.playing { "playing (p pause)" } else { "paused (p play)" }
+            );
+            canvas.text(ax + 4, ay + ah - 16, &line, 0x00_CC_DD_CC);
+        }
+        Media::Palette(pal) => {
+            let cell = ((aw - 8) / 16).min((ah - 8) / 16).clamp(2, 16);
+            for i in 0..256usize {
+                let cx = ax + 4 + (i as i64 % 16) * cell;
+                let cy = ay + 4 + (i as i64 / 16) * cell;
+                let c = ((pal[i * 3] as u32) << 16) | ((pal[i * 3 + 1] as u32) << 8) | pal[i * 3 + 2] as u32;
+                canvas.rect(cx, cy, cell - 1, cell - 1, c);
+            }
+        }
+        Media::Archive { entries } => {
+            canvas.text(ax + 6, ay + 6, &format!("MIX archive: {entries} entries"), 0x00_CC_CC_DD);
+            canvas.text(ax + 6, ay + 20, "click an entry node to preview it", 0x00_88_88_AA);
+        }
+        Media::Text => {
+            canvas.text(ax + 6, ay + 6, "no visual media (metadata above)", 0x00_AA_AA_CC);
+        }
+        Media::Error(e) => {
+            let mut yy = ay + 6;
+            for chunk in wrap_text(e, (aw / 8).max(8) as usize).into_iter().take(8) {
+                canvas.text(ax + 6, yy, &chunk, 0x00_FF_88_88);
+                yy += 10;
+            }
+        }
+    }
+}
+
 fn draw_view(canvas: &mut Canvas, v: &View) {
     let visible: HashSet<usize> = v.visible.iter().copied().collect();
     // Edges first.
@@ -632,9 +885,10 @@ fn draw_view(canvas: &mut Canvas, v: &View) {
     canvas.text(
         8,
         canvas.h as i64 - 20,
-        "q quit  arrows pan  +/- zoom  t/g layout  f focus  n next archive  k filter  / search  r reset",
+        "q quit  arrows pan  +/- zoom  t/g layout  f focus  n next archive  p play  x export  k filter  / search",
         0x00_77_77_88,
     );
+    draw_preview(canvas, v);
 }
 
 struct App {
@@ -737,11 +991,18 @@ impl App {
                         'r' => {
                             v.focus = false;
                             v.selected = None;
+                            v.preview = None;
                             v.rebuild_view();
                         }
                         '+' | '=' => v.zoom = (v.zoom * 1.15).min(4.0),
                         '-' => v.zoom = (v.zoom / 1.15).max(0.1),
                         'n' | 'N' => v.next_archive(),
+                        'p' | 'P' => {
+                            if let Some(pr) = &mut v.preview {
+                                pr.toggle_play();
+                            }
+                        }
+                        'x' | 'X' => export_preview(v),
                         'a' | 'A' => v.pan.0 += 40.0,
                         'd' | 'D' => v.pan.0 -= 40.0,
                         'w' | 'W' => v.pan.1 += 40.0,
@@ -755,8 +1016,12 @@ impl App {
             Key::Named(NamedKey::ArrowUp) => v.pan.1 += 40.0,
             Key::Named(NamedKey::ArrowDown) => v.pan.1 -= 40.0,
             Key::Named(NamedKey::Escape) => {
-                v.searching = false;
-                v.query.clear();
+                if v.searching {
+                    v.searching = false;
+                    v.query.clear();
+                } else {
+                    v.preview = None;
+                }
             }
             _ => {}
         }
@@ -764,6 +1029,25 @@ impl App {
 }
 
 impl ApplicationHandler for App {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let mut redraw = false;
+        if let Some(v) = self.view.as_mut() {
+            if let Some(p) = v.preview.as_mut() {
+                redraw |= p.tick(now);
+                match p.next_tick() {
+                    Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
+                    None => event_loop.set_control_flow(ControlFlow::Wait),
+                }
+            }
+        }
+        if redraw {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -860,8 +1144,13 @@ impl ApplicationHandler for App {
                         ElementState::Released => {
                             v.dragging = false;
                             if !v.drag_moved {
-                                let hit = v.hit_test(self.cursor.0, self.cursor.1);
-                                v.selected = hit;
+                                let panel = v.preview_panel_width() as f32;
+                                let hit = if self.cursor.0 > v.viewport.0 - panel {
+                                    v.selected
+                                } else {
+                                    v.hit_test(self.cursor.0, self.cursor.1)
+                                };
+                                v.set_selection(hit);
                                 if v.focus {
                                     v.rebuild_view();
                                 }
@@ -925,11 +1214,23 @@ impl ApplicationHandler for App {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut render: Option<String> = None;
+    let mut preview_arg: Option<String> = None;
+    let mut preview_frame: Option<usize> = None;
     let mut path: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--render" {
             render = args.get(i + 1).cloned();
+            i += 2;
+            continue;
+        }
+        if args[i] == "--preview" {
+            preview_arg = args.get(i + 1).cloned();
+            i += 2;
+            continue;
+        }
+        if args[i] == "--preview-frame" {
+            preview_frame = args.get(i + 1).and_then(|s| s.parse().ok());
             i += 2;
             continue;
         }
@@ -948,6 +1249,23 @@ fn main() {
                 let mut v = View::new(graph);
                 v.viewport = (1600.0, 1000.0);
                 v.layout();
+                if let Some(label) = &preview_arg {
+                    match v.graph.nodes.iter().position(|n| n.label.eq_ignore_ascii_case(label) || n.label == *label) {
+                        Some(i) => {
+                            v.selected = Some(i);
+                            let mut p = Preview::load_with(&v.graph, i, false);
+                            if let Some(n) = preview_frame {
+                                if let Media::Anim { frame, playing, next, .. } = &mut p.media {
+                                    *frame = n;
+                                    *playing = false;
+                                    *next = Instant::now();
+                                }
+                            }
+                            v.preview = Some(p);
+                        }
+                        None => eprintln!("no node labeled {label:?}"),
+                    }
+                }
                 let mut canvas = Canvas::new(1600, 1000);
                 draw_view(&mut canvas, &v);
                 match save_png(&out, &canvas) {
