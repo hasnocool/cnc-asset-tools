@@ -257,6 +257,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cnc-lcw-decode"
+version = "0.1.0"
+
+[[package]]
 name = "cnc-mix"
 version = "0.1.0"
 dependencies = [
@@ -270,7 +274,7 @@ name = "cnc-shp"
 version = "0.1.0"
 dependencies = [
  "cnc-imaging",
- "cnc_lcw",
+ "cnc-lcw-decode",
  "cnc_palette",
 ]
 
@@ -280,7 +284,7 @@ version = "0.1.0"
 dependencies = [
  "cnc-aud",
  "cnc-imaging",
- "cnc_lcw",
+ "cnc-lcw-decode",
 ]
 
 [[package]]
@@ -292,13 +296,6 @@ dependencies = [
 
 [[package]]
 name = "cnc_crc"
-version = "0.1.0"
-dependencies = [
- "cnc_support",
-]
-
-[[package]]
-name = "cnc_lcw"
 version = "0.1.0"
 dependencies = [
  "cnc_support",

@@ -102,6 +102,12 @@ pub fn decode(bytes: &[u8]) -> Result<Shape, ShpError> {
     let pixels = (width as usize)
         .checked_mul(height as usize)
         .ok_or(ShpError::Truncated)?;
+    if pixels > 16_000_000 {
+        return Err(ShpError::Unsupported(format!(
+            "frame {}x{} exceeds 16M pixels",
+            width, height
+        )));
+    }
     let mut out_frames: Vec<Option<Vec<u8>>> = vec![None; frames];
     let mut lcw_offsets: Vec<(usize, usize)> = Vec::new(); // (data offset, frame index)
 
@@ -199,7 +205,7 @@ pub fn decode(bytes: &[u8]) -> Result<Shape, ShpError> {
 /// slack for the delta buffer when `wanted > pixels`).
 fn lcw_decompress(data: &[u8], wanted: usize, at_least: usize) -> Result<Vec<u8>, ShpError> {
     let mut dest = vec![0u8; wanted + 1024];
-    let written = cnc_lcw::uncompress(data, &mut dest);
+    let written = cnc_lcw_decode::uncompress(data, &mut dest).map_err(|_| ShpError::Truncated)?;
     if written < at_least {
         return Err(ShpError::Truncated);
     }

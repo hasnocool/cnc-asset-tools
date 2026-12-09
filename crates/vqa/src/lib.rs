@@ -130,6 +130,11 @@ impl VqaState {
         let height = u16::from_le_bytes([header[8], header[9]]) as usize;
         let vec_w = header[10] as usize;
         let vec_h = header[11] as usize;
+        if width.checked_mul(height).map(|p| p > 16_000_000).unwrap_or(true) {
+            return Err(VqaError::Unsupported(format!(
+                "frame {width}x{height} exceeds 16M pixels"
+            )));
+        }
         if width == 0 || height == 0 || vec_w != 4 || !(vec_h == 2 || vec_h == 4) {
             return Err(VqaError::Unsupported(format!(
                 "vector/geometry {width}x{height} block {vec_w}x{vec_h}"
@@ -594,6 +599,11 @@ pub fn decode_wsa(bytes: &[u8]) -> Result<Animation, VqaError> {
     if frames == 0 || width == 0 || height == 0 {
         return Err(VqaError::BadMagic);
     }
+    if width.saturating_mul(height) > 16_000_000 {
+        return Err(VqaError::Unsupported(format!(
+            "frame {width}x{height} exceeds 16M pixels"
+        )));
+    }
     let table = 14usize;
     let n_offsets = frames + 2;
     if table + n_offsets * 4 > bytes.len() {
@@ -637,7 +647,8 @@ pub fn decode_wsa(bytes: &[u8]) -> Result<Animation, VqaError> {
             return Err(VqaError::Truncated);
         }
         let mut delta = vec![0u8; width * height * 2 + 1024];
-        let written = cnc_lcw::uncompress(&bytes[start..end], &mut delta);
+        let written = cnc_lcw_decode::uncompress(&bytes[start..end], &mut delta)
+            .map_err(|_| VqaError::Truncated)?;
         delta.truncate(written);
         xor_delta(&delta, &mut buffer)?;
         out.push(buffer.clone());

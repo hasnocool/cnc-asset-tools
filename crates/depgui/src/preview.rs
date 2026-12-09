@@ -1,6 +1,7 @@
 //! Asset preview for a selected graph node: locate the bytes behind a node
 //! (top-level or nested MIX entry), sniff/decode them, and drive playback.
 
+use crate::logging::Level;
 use cnc_deps::{Graph, NodeKind};
 use cnc_imaging::Image;
 use std::path::{Path, PathBuf};
@@ -10,16 +11,22 @@ use std::time::{Duration, Instant};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+pub struct Diag {
+    pub level: Level,
+    pub msg: String,
+}
+
 pub struct Preview {
     pub title: String,
     pub kind: NodeKind,
     pub meta: Vec<String>,
     pub media: Media,
+    pub diagnostics: Vec<Diag>,
 }
 
 pub enum Media {
     Error(String),
-    Text,
+    Text { lines: Vec<String> },
     Archive { entries: usize },
     Image(Image),
     Anim {
@@ -57,10 +64,25 @@ pub struct AudioTrack {
 
 impl AudioTrack {
     pub fn new(samples: Vec<i16>, sample_rate: u32, channels: u8) -> AudioTrack {
+        Self::new_with(samples, sample_rate, channels, true)
+    }
+
+    /// `autoplay=false` prepares the track without writing/spawning anything
+    /// (headless renders and audits); `start` can still play it later.
+    pub fn new_with(
+        samples: Vec<i16>,
+        sample_rate: u32,
+        channels: u8,
+        autoplay: bool,
+    ) -> AudioTrack {
         let wav = tmp_path("wav");
-        let audio = cnc_aud::Audio::new(sample_rate, channels, samples.clone());
-        let _ = std::fs::write(&wav, cnc_aud::wav_bytes(&audio));
-        let player = spawn_wav(&wav);
+        let player = if autoplay {
+            let audio = cnc_aud::Audio::new(sample_rate, channels, samples.clone());
+            let _ = std::fs::write(&wav, cnc_aud::wav_bytes(&audio));
+            spawn_wav(&wav)
+        } else {
+            None
+        };
         let playing = player.is_some();
         AudioTrack { samples, sample_rate, channels, wav, player, playing }
     }
@@ -99,6 +121,45 @@ impl Drop for AudioTrack {
 }
 
 impl Preview {
+    pub fn summary(&self) -> String {
+        match &self.media {
+            Media::Error(e) => format!("error: {e}"),
+            Media::Text { lines } => format!("text, {} line(s)", lines.len()),
+            Media::Archive { entries } => format!("MIX archive: {entries} entries"),
+            Media::Image(img) => format!("image {}x{}", img.width, img.height),
+            Media::Anim { width, height, frames, fps, .. } => {
+                format!("animation {width}x{height}, {} frames @ {fps:.1} fps", frames.len())
+            }
+            Media::Audio(t) => format!(
+                "audio {} Hz, {} ch, {:.2}s",
+                t.sample_rate,
+                t.channels,
+                t.samples.len() as f64
+                    / (t.sample_rate as f64 * t.channels.max(1) as f64)
+            ),
+            Media::Palette(_) => "palette: 256 colors".to_string(),
+        }
+    }
+
+    /// Summary for a synthetic category group node (`Shape ×N`).
+    pub fn group_summary(label: &str, kind: NodeKind, count: usize, sample: &[String]) -> Preview {
+        let mut meta = vec![
+            format!("category group: {count} entries"),
+            format!("kind: {kind:?}"),
+        ];
+        if !sample.is_empty() {
+            meta.push(format!("sample: {}", sample.join(", ")));
+        }
+        meta.push("click the group node again to collapse".into());
+        Preview {
+            title: label.to_string(),
+            kind,
+            meta,
+            media: Media::Text { lines: Vec::new() },
+            diagnostics: Vec::new(),
+        }
+    }
+
     pub fn load(graph: &Graph, idx: usize) -> Preview {
         Self::load_with(graph, idx, true)
     }
@@ -113,11 +174,25 @@ impl Preview {
         if !node.detail.is_empty() {
             meta.push(format!("source: {}", node.detail));
         }
-        let media = match decode(graph, idx, &mut meta, autoplay) {
+        let mut diagnostics = Vec::new();
+        diagnostics.push(Diag {
+            level: Level::Debug,
+            msg: format!("load {:?} {}", node.kind, node.label),
+        });
+        if !node.detail.is_empty() {
+            diagnostics.push(Diag {
+                level: Level::Debug,
+                msg: format!("source: {}", node.detail),
+            });
+        }
+        let media = match decode(graph, idx, &mut meta, autoplay, &mut diagnostics) {
             Ok(m) => m,
-            Err(e) => Media::Error(e),
+            Err(e) => {
+                diagnostics.push(Diag { level: Level::Error, msg: format!("decode failed: {e}") });
+                Media::Error(e)
+            }
         };
-        Preview { title, kind: node.kind, meta, media }
+        Preview { title, kind: node.kind, meta, media, diagnostics }
     }
 
     pub fn is_playing(&self) -> bool {
@@ -284,182 +359,550 @@ fn best_palette(graph: &Graph, idx: usize) -> Option<[u8; 768]> {
     None
 }
 
-fn decode(graph: &Graph, idx: usize, meta: &mut Vec<String>, autoplay: bool) -> Result<Media, String> {
+fn diag(diags: &mut Vec<Diag>, level: Level, msg: impl Into<String>) {
+    diags.push(Diag { level, msg: msg.into() });
+}
+
+fn anim_media(
+    width: u32,
+    height: u32,
+    fps: f64,
+    frames: Vec<Vec<u8>>,
+    palettes: Vec<Option<[u8; 768]>>,
+    fallback: Option<[u8; 768]>,
+    audio: Option<AudioTrack>,
+) -> Media {
+    Media::Anim {
+        width,
+        height,
+        fps,
+        frames,
+        palettes,
+        fallback,
+        frame: 0,
+        playing: true,
+        next: Instant::now(),
+        audio,
+    }
+}
+
+fn shp_media(shape: cnc_shp::Shape, palette: Option<[u8; 768]>, meta: &mut Vec<String>) -> Media {
+    meta.push(format!("size: {}x{}", shape.width, shape.height));
+    meta.push(format!("frames: {}", shape.frames.len()));
+    meta.push(format!(
+        "palette: {}",
+        if palette.is_some() { "found in graph" } else { "grayscale (no palette found)" }
+    ));
+    let frames: Vec<Vec<u8>> = shape.frames.iter().map(|f| f.indices.clone()).collect();
+    anim_media(shape.width as u32, shape.height as u32, 10.0, frames, Vec::new(), palette, None)
+}
+
+fn wsa_media(a: cnc_vqa::Animation, meta: &mut Vec<String>) -> Media {
+    meta.push(format!("size: {}x{}", a.width, a.height));
+    meta.push(format!("frames: {}", a.frames.len()));
+    meta.push(format!("fps: {:.2} (WSA)", a.fps));
+    anim_media(a.width, a.height, a.fps.max(1.0), a.frames, a.frame_palettes, a.palette, None)
+}
+
+fn vqa_media(
+    vqa: cnc_vqa::Vqa,
+    autoplay: bool,
+    meta: &mut Vec<String>,
+    diags: &mut Vec<Diag>,
+) -> Media {
+    let a = vqa.animation;
+    meta.push(format!("size: {}x{}", a.width, a.height));
+    meta.push(format!("frames: {}", a.frames.len()));
+    meta.push(format!("fps: {:.2}", a.fps));
+    let mut audio_track = None;
+    if let Some(au) = vqa.audio {
+        meta.push(format!(
+            "audio: {} Hz, {} ch, {:.2}s",
+            au.sample_rate,
+            au.channels,
+            au.samples.len() as f64 / (au.sample_rate as f64 * au.channels.max(1) as f64)
+        ));
+        let t = AudioTrack::new_with(au.samples, au.sample_rate, au.channels, autoplay);
+        diag(
+            diags,
+            Level::Debug,
+            format!(
+                "vqa audio: {} Hz {} ch, player {}",
+                t.sample_rate,
+                t.channels,
+                if t.player.is_some() { "started" } else { "unavailable" }
+            ),
+        );
+        meta.push(format!(
+            "audio playback: {}",
+            if t.player.is_some() || std::path::Path::new(&t.wav).exists() {
+                "ready (p play/pause)"
+            } else {
+                "no player found (animation only)"
+            }
+        ));
+        audio_track = Some(t);
+    } else {
+        meta.push("audio: none".into());
+    }
+    anim_media(a.width, a.height, a.fps.max(1.0), a.frames, a.frame_palettes, a.palette, audio_track)
+}
+
+fn audio_media(audio: cnc_aud::Audio, autoplay: bool, meta: &mut Vec<String>, diags: &mut Vec<Diag>) -> Media {
+    let dur = audio.samples.len() as f64
+        / (audio.sample_rate as f64 * audio.channels.max(1) as f64);
+    meta.push(format!("rate: {} Hz", audio.sample_rate));
+    meta.push(format!("channels: {}", audio.channels));
+    meta.push(format!("samples: {}", audio.samples.len()));
+    meta.push(format!("duration: {dur:.2}s"));
+    let track = AudioTrack::new_with(audio.samples, audio.sample_rate, audio.channels, autoplay);
+    let available = autoplay && track.player.is_some() || !autoplay;
+    diag(
+        diags,
+        Level::Debug,
+        format!(
+            "audio: {} Hz {} ch, player {}",
+            track.sample_rate,
+            track.channels,
+            if available { "ready" } else { "unavailable" }
+        ),
+    );
+    meta.push(format!(
+        "audio playback: {}",
+        if available { "ready (p play/pause)" } else { "no player found (waveform only)" }
+    ));
+    Media::Audio(track)
+}
+
+fn archive_media(bytes: &[u8], meta: &mut Vec<String>, diags: &mut Vec<Diag>) -> Result<Media, String> {
+    let tmp = tmp_path("mix");
+    std::fs::write(&tmp, bytes).map_err(|e| format!("temp: {e}"))?;
+    let res = cnc_mix::MixArchive::open(&tmp);
+    let _ = std::fs::remove_file(&tmp);
+    match res {
+        Ok(a) => {
+            meta.push(format!("archive entries: {}", a.entries().len()));
+            diag(diags, Level::Debug, format!("MIX parsed: {} entries", a.entries().len()));
+            Ok(Media::Archive { entries: a.entries().len() })
+        }
+        Err(e) => Err(format!("MIX: {e:?}")),
+    }
+}
+
+fn palette_media(bytes: &[u8]) -> Result<Media, String> {
+    if bytes.len() >= 768 {
+        let mut pal = [0u8; 768];
+        pal.copy_from_slice(&bytes[..768]);
+        Ok(Media::Palette(pal))
+    } else {
+        Err(format!("palette too short: {} bytes", bytes.len()))
+    }
+}
+
+fn image_media(img: Image, meta: &mut Vec<String>) -> Media {
+    meta.push(format!("size: {}x{}", img.width, img.height));
+    Media::Image(img)
+}
+
+fn decode_text(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let zeros = bytes.iter().filter(|&&b| b == 0).count();
+    let utf16 = bytes.len() % 2 == 0 && zeros * 3 > bytes.len();
+    let text = if utf16 {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    let total = text.chars().count().max(1);
+    let ascii_ok = text
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || matches!(c, ' ' | '\n' | '\r' | '\t'))
+        .count();
+    if utf16 {
+        // MIX/binary headers are full of zero bytes; only accept UTF-16 when
+        // the decoded characters are overwhelmingly ASCII text.
+        if ascii_ok * 100 / total < 92 || text.contains('\0') {
+            return None;
+        }
+    } else {
+        let printable = text
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+            .count();
+        if printable * 100 / total < 92 {
+            return None;
+        }
+    }
+    let mut out = String::new();
+    for line in text.lines().take(600) {
+        let trimmed: String = line.chars().take(200).collect();
+        out.push_str(&trimmed);
+        out.push('\n');
+        if out.len() > 8000 {
+            break;
+        }
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// C&C / Red Alert FNT v3 (4bpp proportional bitmap font)
+// ---------------------------------------------------------------------------
+
+struct FntGlyph {
+    width: usize,
+    height: usize,
+    y_offset: usize,
+    pixels: Vec<u8>, // nibbles, low nibble first per byte
+}
+
+fn decode_fnt(bytes: &[u8]) -> Option<(u8, u8, Vec<FntGlyph>)> {
+    if bytes.len() < 20 {
+        return None;
+    }
+    let word = |off: usize| u16::from_le_bytes([bytes[off], bytes[off + 1]]) as usize;
+    // v3: CompMethod 0, NumBlks 5; InfoBlock placed right after the 14-byte header.
+    if bytes[2] != 0x00 || bytes[3] != 0x05 {
+        return None;
+    }
+    let info = word(4);
+    if info + 6 > bytes.len() || bytes[info] != 0x12 || bytes[info + 1] != 0x10 || bytes[info + 2] != 0x00 {
+        return None;
+    }
+    let nr = bytes[info + 3] as usize;
+    let height = bytes[info + 4];
+    let max_width = bytes[info + 5];
+    let count = nr + 1;
+    let offset_blk = word(6);
+    let width_blk = word(8);
+    let data_blk = word(10);
+    let height_blk = word(12);
+    if offset_blk + count * 2 > bytes.len()
+        || width_blk + count > bytes.len()
+        || height_blk + count * 2 > bytes.len()
+    {
+        return None;
+    }
+    let mut glyphs = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = u16::from_le_bytes([
+            bytes[offset_blk + i * 2],
+            bytes[offset_blk + i * 2 + 1],
+        ]) as usize;
+        let width = bytes[width_blk + i] as usize;
+        let hword = u16::from_le_bytes([
+            bytes[height_blk + i * 2],
+            bytes[height_blk + i * 2 + 1],
+        ]);
+        let gh = (hword >> 8) as usize;
+        let gy = (hword & 0xFF) as usize;
+        if width == 0 || gh == 0 || off == 0 {
+            glyphs.push(FntGlyph { width, height: 0, y_offset: gy, pixels: Vec::new() });
+            continue;
+        }
+        let stride = (width + 1) / 2;
+        let need = stride.checked_mul(gh)?;
+        if off < data_blk || off + need > bytes.len() {
+            return None;
+        }
+        let mut pixels = Vec::with_capacity(width * gh);
+        for row in 0..gh {
+            let base = off + row * stride;
+            for col in 0..width {
+                let b = bytes[base + col / 2];
+                pixels.push(if col % 2 == 0 { b & 0x0F } else { b >> 4 });
+            }
+        }
+        glyphs.push(FntGlyph { width, height: gh, y_offset: gy, pixels });
+    }
+    Some((height, max_width, glyphs))
+}
+
+fn fnt_preview_image(height: u8, max_width: u8, glyphs: &[FntGlyph]) -> Image {
+    const COLS: usize = 16;
+    let cell_w = (max_width as usize).max(1);
+    let cell_h = (height as usize).max(1);
+    let scale = if cell_h <= 6 { 4 } else { 2 };
+    let rows = (glyphs.len() + COLS - 1) / COLS;
+    let img_w = (COLS * cell_w + COLS + 1) * scale;
+    let img_h = (rows * cell_h + rows + 1) * scale;
+    let mut rgba = vec![255u8; img_w * img_h * 4];
+    for i in 0..(img_w * img_h) {
+        rgba[i * 4] = 28;
+        rgba[i * 4 + 1] = 28;
+        rgba[i * 4 + 2] = 36;
+    }
+    for (gi, g) in glyphs.iter().enumerate() {
+        let gx = (gi % COLS) * (cell_w + 1) + 1;
+        let gy = (gi / COLS) * (cell_h + 1) + 1;
+        if g.height == 0 {
+            continue;
+        }
+        for row in 0..g.height {
+            for col in 0..g.width {
+                let v = g.pixels[row * g.width + col];
+                let target_y = gy + g.y_offset + row;
+                if target_y >= gy + cell_h {
+                    continue;
+                }
+                let c = if v == 0 { (60, 60, 72) } else { (220, 220, 180) };
+                for sy in 0..scale {
+                    for sx in 0..scale {
+                        let px = (gx + col) * scale + sx;
+                        let py = target_y * scale + sy;
+                        if px < img_w && py < img_h {
+                            let o = (py * img_w + px) * 4;
+                            rgba[o] = c.0;
+                            rgba[o + 1] = c.1;
+                            rgba[o + 2] = c.2;
+                            rgba[o + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Image::from_rgba(img_w as u32, img_h as u32, rgba).ok().unwrap_or_else(|| Image::new(1, 1))
+}
+
+fn fnt_media(bytes: &[u8], meta: &mut Vec<String>) -> Option<Media> {
+    let (height, max_width, glyphs) = decode_fnt(bytes)?;
+    meta.push(format!("font: {} glyphs", glyphs.len()));
+    meta.push(format!("font height: {height}, max width: {max_width}"));
+    meta.push("decoded as: FNT font atlas".into());
+    Some(Media::Image(fnt_preview_image(height, max_width, &glyphs)))
+}
+
+fn text_prefix(bytes: &[u8]) -> Option<String> {
+    let mut out = String::new();
+    for &b in bytes.iter().take(120) {
+        if b == b'\n' || b == b'\r' || b == b'\t' || (32..=126).contains(&b) {
+            out.push(b as char);
+        } else {
+            break;
+        }
+    }
+    let trimmed = out.trim();
+    (trimmed.len() >= 8).then(|| trimmed.chars().take(100).collect())
+}
+
+fn text_media(bytes: &[u8], meta: &mut Vec<String>) -> Option<Media> {
+    let text = decode_text(bytes)?;
+    let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    meta.push(format!("text lines: {}", lines.len()));
+    meta.push("decoded as: text".into());
+    Some(Media::Text { lines })
+}
+
+/// Last resort: sniff the bytes rather than trusting the node's kind.
+fn fallback_media(
+    bytes: &[u8],
+    graph: &Graph,
+    idx: usize,
+    label: &str,
+    meta: &mut Vec<String>,
+    diags: &mut Vec<Diag>,
+    autoplay: bool,
+) -> Result<Media, String> {
+    diag(diags, Level::Debug, "trying fallback decoders");
+    if let Some(m) = text_media(bytes, meta) {
+        diag(diags, Level::Debug, "fallback text: ok");
+        return Ok(m);
+    }
+    diag(diags, Level::Debug, "fallback text: not printable");
+    if let Some(m) = fnt_media(bytes, meta) {
+        diag(diags, Level::Debug, "fallback FNT: ok");
+        return Ok(m);
+    }
+    diag(diags, Level::Debug, "fallback FNT: no");
+    match cnc_imaging::load_image(bytes, label) {
+        Ok(img) => {
+            diag(diags, Level::Debug, "fallback image: ok");
+            meta.push("decoded as: image (sniffed)".into());
+            return Ok(image_media(img, meta));
+        }
+        Err(e) => diag(diags, Level::Debug, format!("fallback image: {e:?}")),
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"FORM" && &bytes[8..12] == b"WVQA"
+        || bytes.starts_with(b"VQHD")
+    {
+        match cnc_vqa::decode_vqa(bytes) {
+            Ok(v) => {
+                diag(diags, Level::Debug, "fallback VQA: ok");
+                meta.push("decoded as: VQA (sniffed)".into());
+                return Ok(vqa_media(v, autoplay, meta, diags));
+            }
+            Err(e) => diag(diags, Level::Debug, format!("fallback VQA: {e}")),
+        }
+    }
+    match cnc_vqa::decode_wsa(bytes) {
+        Ok(a) => {
+            diag(diags, Level::Debug, "fallback WSA: ok");
+            meta.push("decoded as: WSA (sniffed)".into());
+            return Ok(wsa_media(a, meta));
+        }
+        Err(e) => diag(diags, Level::Debug, format!("fallback WSA: {e}")),
+    }
+    match cnc_shp::decode(bytes) {
+        Ok(shape) => {
+            diag(diags, Level::Debug, "fallback SHP: ok");
+            meta.push("decoded as: SHP (sniffed)".into());
+            return Ok(shp_media(shape, best_palette(graph, idx), meta));
+        }
+        Err(e) => diag(diags, Level::Debug, format!("fallback SHP: {e}")),
+    }
+    match cnc_aud::Audio::decode(bytes) {
+        Ok(audio) => {
+            diag(diags, Level::Debug, "fallback AUD: ok");
+            meta.push("decoded as: AUD (sniffed)".into());
+            return Ok(audio_media(audio, autoplay, meta, diags));
+        }
+        Err(e) => diag(diags, Level::Debug, format!("fallback AUD: {e:?}")),
+    }
+    if bytes.len() == 768 {
+        diag(diags, Level::Debug, "fallback palette: ok");
+        meta.push("decoded as: palette (sniffed)".into());
+        return palette_media(bytes);
+    }
+    match archive_media(bytes, meta, diags) {
+        Ok(m) => {
+            meta.push("decoded as: MIX (sniffed)".into());
+            return Ok(m);
+        }
+        Err(e) => diag(diags, Level::Debug, format!("fallback MIX: {e}")),
+    }
+    Err("no decoder matched the bytes".into())
+}
+
+fn decode(
+    graph: &Graph,
+    idx: usize,
+    meta: &mut Vec<String>,
+    autoplay: bool,
+    diags: &mut Vec<Diag>,
+) -> Result<Media, String> {
     let node = &graph.nodes[idx];
     let bytes = load_bytes(graph, idx)?;
     meta.push(format!("bytes: {}", bytes.len()));
-    match node.kind {
-        NodeKind::Archive => {
-            let tmp = tmp_path("mix");
-            std::fs::write(&tmp, &bytes).map_err(|e| format!("temp: {e}"))?;
-            let res = cnc_mix::MixArchive::open(&tmp);
-            let _ = std::fs::remove_file(&tmp);
-            match res {
-                Ok(a) => {
-                    meta.push(format!("archive entries: {}", a.entries().len()));
-                    Ok(Media::Archive { entries: a.entries().len() })
-                }
-                Err(e) => Err(format!("MIX: {e:?}")),
-            }
-        }
-        NodeKind::Palette => {
-            if bytes.len() >= 768 {
-                let mut pal = [0u8; 768];
-                pal.copy_from_slice(&bytes[..768]);
-                Ok(Media::Palette(pal))
-            } else {
-                Err(format!("palette too short: {} bytes", bytes.len()))
-            }
-        }
+    diag(diags, Level::Debug, format!("bytes: {}, first: {}", bytes.len(), hex_head(&bytes, 16)));
+    let primary: Result<Media, String> = match node.kind {
+        NodeKind::Archive => archive_media(&bytes, meta, diags),
+        NodeKind::Palette => palette_media(&bytes),
         NodeKind::Shape => match cnc_shp::decode(&bytes) {
             Ok(shape) => {
-                let palette = best_palette(graph, idx);
-                meta.push(format!("size: {}x{}", shape.width, shape.height));
-                meta.push(format!("frames: {}", shape.frames.len()));
-                meta.push(format!(
-                    "palette: {}",
-                    if palette.is_some() { "found in graph" } else { "grayscale (no palette found)" }
-                ));
-                let frames: Vec<Vec<u8>> = shape.frames.iter().map(|f| f.indices.clone()).collect();
-                Ok(Media::Anim {
-                    width: shape.width as u32,
-                    height: shape.height as u32,
-                    fps: 10.0,
-                    frames,
-                    palettes: Vec::new(),
-                    fallback: palette,
-                    frame: 0,
-                    playing: true,
-                    next: Instant::now(),
-                    audio: None,
-                })
+                diag(diags, Level::Debug, "SHP: ok");
+                Ok(shp_media(shape, best_palette(graph, idx), meta))
             }
-            Err(shp_err) => {
-                // Header overlap: some WSA animations were typed as Shape.
-                let a = cnc_vqa::decode_wsa(&bytes).map_err(|_| format!("SHP: {shp_err}"))?;
-                meta.push("container: WSA (typed as Shape by header)".into());
-                meta.push(format!("size: {}x{}", a.width, a.height));
-                meta.push(format!("frames: {}", a.frames.len()));
-                meta.push(format!("fps: {:.2}", a.fps));
-                Ok(Media::Anim {
-                    width: a.width,
-                    height: a.height,
-                    fps: a.fps.max(1.0),
-                    frames: a.frames,
-                    palettes: a.frame_palettes,
-                    fallback: a.palette,
-                    frame: 0,
-                    playing: true,
-                    next: Instant::now(),
-                    audio: None,
-                })
+            Err(e) => {
+                diag(diags, Level::Debug, format!("SHP: {e}"));
+                Err(format!("SHP: {e}"))
             }
         },
         NodeKind::Video => {
-            if bytes.len() >= 12 && &bytes[0..4] == b"FORM" || bytes.starts_with(b"VQHD") {
-                let vqa = cnc_vqa::decode_vqa(&bytes).map_err(|e| format!("VQA: {e}"))?;
-                let a = vqa.animation;
-                meta.push(format!("size: {}x{}", a.width, a.height));
-                meta.push(format!("frames: {}", a.frames.len()));
-                meta.push(format!("fps: {:.2}", a.fps));
-                let audio = match vqa.audio {
-                    Some(au) => {
-                        meta.push(format!(
-                            "audio: {} Hz, {} ch, {:.2}s",
-                            au.sample_rate,
-                            au.channels,
-                            au.samples.len() as f64
-                                / (au.sample_rate as f64 * au.channels.max(1) as f64)
-                        ));
-                        Some(au)
+            let is_vqa = (bytes.len() >= 12 && &bytes[0..4] == b"FORM" && &bytes[8..12] == b"WVQA")
+                || bytes.starts_with(b"VQHD");
+            if is_vqa {
+                match cnc_vqa::decode_vqa(&bytes) {
+                    Ok(v) => {
+                        diag(diags, Level::Debug, "VQA: ok");
+                        Ok(vqa_media(v, autoplay, meta, diags))
                     }
-                    None => {
-                        meta.push("audio: none".into());
-                        None
+                    Err(e) => {
+                        diag(diags, Level::Debug, format!("VQA: {e}"));
+                        Err(format!("VQA: {e}"))
                     }
-                };
-                let audio_track = audio.map(|au| {
-                    let mut t = AudioTrack::new(au.samples, au.sample_rate, au.channels);
-                    if !autoplay {
-                        t.stop();
-                    }
-                    t
-                });
-                if let Some(track) = &audio_track {
-                    let available = track.player.is_some() || std::path::Path::new(&track.wav).exists();
-                    meta.push(format!(
-                        "audio playback: {}",
-                        if available { "ready (p play/pause)" } else { "no player found (animation only)" }
-                    ));
                 }
-                Ok(Media::Anim {
-                    width: a.width,
-                    height: a.height,
-                    fps: a.fps.max(1.0),
-                    frames: a.frames,
-                    palettes: a.frame_palettes,
-                    fallback: a.palette,
-                    frame: 0,
-                    playing: true,
-                    next: Instant::now(),
-                    audio: audio_track,
-                })
             } else {
-                let a = cnc_vqa::decode_wsa(&bytes).map_err(|e| format!("WSA: {e}"))?;
-                meta.push(format!("size: {}x{}", a.width, a.height));
-                meta.push(format!("frames: {}", a.frames.len()));
-                meta.push(format!("fps: {:.2} (WSA default)", a.fps));
-                Ok(Media::Anim {
-                    width: a.width,
-                    height: a.height,
-                    fps: a.fps.max(1.0),
-                    frames: a.frames,
-                    palettes: a.frame_palettes,
-                    fallback: a.palette,
-                    frame: 0,
-                    playing: true,
-                    next: Instant::now(),
-                    audio: None,
-                })
+                match cnc_vqa::decode_wsa(&bytes) {
+                    Ok(a) => {
+                        diag(diags, Level::Debug, "WSA: ok");
+                        Ok(wsa_media(a, meta))
+                    }
+                    Err(e) => {
+                        diag(diags, Level::Debug, format!("WSA: {e}"));
+                        Err(format!("WSA: {e}"))
+                    }
+                }
             }
         }
-        NodeKind::Audio => {
-            let audio = cnc_aud::Audio::decode(&bytes).map_err(|e| format!("AUD: {e:?}"))?;
-            let dur = audio.samples.len() as f64
-                / (audio.sample_rate as f64 * audio.channels.max(1) as f64);
-            meta.push(format!("rate: {} Hz", audio.sample_rate));
-            meta.push(format!("channels: {}", audio.channels));
-            meta.push(format!("samples: {}", audio.samples.len()));
-            meta.push(format!("duration: {dur:.2}s"));
-            let mut track = AudioTrack::new(audio.samples, audio.sample_rate, audio.channels);
-            let available = track.player.is_some() || std::path::Path::new(&track.wav).exists();
-            if !autoplay {
-                track.stop();
+        NodeKind::Audio => match cnc_aud::Audio::decode(&bytes) {
+            Ok(a) => {
+                diag(diags, Level::Debug, "AUD: ok");
+                Ok(audio_media(a, autoplay, meta, diags))
             }
-            meta.push(format!(
-                "audio playback: {}",
-                if available { "ready (p play/pause)" } else { "no player found (waveform only)" }
-            ));
-            Ok(Media::Audio(track))
-        }
-        NodeKind::Image => {
-            let img = cnc_imaging::load_image(&bytes, &node.label)
-                .map_err(|e| format!("image: {e:?}"))?;
-            meta.push(format!("size: {}x{}", img.width, img.height));
-            Ok(Media::Image(img))
-        }
+            Err(e) => {
+                diag(diags, Level::Debug, format!("AUD: {e:?}"));
+                Err(format!("AUD: {e:?}"))
+            }
+        },
+        NodeKind::Image => match cnc_imaging::load_image(&bytes, &node.label) {
+            Ok(img) => {
+                diag(diags, Level::Debug, "image: ok");
+                Ok(image_media(img, meta))
+            }
+            Err(e) => {
+                diag(diags, Level::Debug, format!("image: {e:?}"));
+                if let Some(m) = fnt_media(&bytes, meta) {
+                    diag(diags, Level::Debug, "font: ok");
+                    Ok(m)
+                } else {
+                    Err(format!("image: {e:?}"))
+                }
+            }
+        },
         NodeKind::IniKey | NodeKind::IniSection | NodeKind::Other | NodeKind::Entry => {
             if bytes.is_empty() {
                 return Err("no data".into());
             }
-            let mut hex = String::new();
-            for b in bytes.iter().take(32) {
-                hex.push_str(&format!("{b:02X} "));
+            if let Some(m) = text_media(&bytes, meta) {
+                diag(diags, Level::Debug, "text: ok");
+                Ok(m)
+            } else {
+                Err("untyped binary asset".into())
             }
-            meta.push(format!("head: {hex}"));
-            Ok(Media::Text)
+        }
+    };
+    match primary {
+        Ok(m) => Ok(m),
+        Err(primary_err) => {
+            if matches!(node.kind, NodeKind::Archive | NodeKind::Palette) {
+                return Err(primary_err);
+            }
+            diag(
+                diags,
+                Level::Warn,
+                format!("primary decode failed ({primary_err}); trying fallbacks"),
+            );
+            match fallback_media(&bytes, graph, idx, &node.label, meta, diags, autoplay) {
+                Ok(m) => Ok(m),
+                Err(f) => {
+                    let mut hex = String::new();
+                    for b in bytes.iter().take(32) {
+                        hex.push_str(&format!("{b:02X} "));
+                    }
+                    meta.push(format!("head: {hex}"));
+                    if let Some(prefix) = text_prefix(&bytes) {
+                        meta.push(format!("text prefix: {prefix}"));
+                    }
+                    Err(format!("{primary_err}; {f}"))
+                }
+            }
         }
     }
+}
+
+fn hex_head(bytes: &[u8], n: usize) -> String {
+    let mut out = String::new();
+    for b in bytes.iter().take(n) {
+        out.push_str(&format!("{b:02X}"));
+    }
+    out
 }
 
 fn spawn_wav(wav: &Path) -> Option<Child> {

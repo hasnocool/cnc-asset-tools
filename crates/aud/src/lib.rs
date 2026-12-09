@@ -98,6 +98,9 @@ impl Audio {
     /// Decode AUD bytes into 16-bit PCM samples.
     pub fn decode(bytes: &[u8]) -> Result<Self, AudError> {
         let header = AudHeader::from_bytes(bytes)?;
+        if header.data_size as usize > bytes.len().saturating_sub(12) {
+            return Err(AudError::DecodeError("data size exceeds file"));
+        }
         let channels = header.channels();
         let data = &bytes[12..];
         let chunks = parse_chunks(data, header.data_size as usize)?;

@@ -162,6 +162,7 @@ enum Kind {
     Tga,
     Bmp,
     Pal,
+    Fnt,
     Unknown,
 }
 
@@ -194,7 +195,19 @@ fn sniff(bytes: &[u8], hint_name: &str) -> Kind {
     if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
         return Kind::Bmp;
     }
-    if !bytes.is_empty() && bytes[0] == 0x0A {
+    if bytes.len() >= 20
+        && &bytes[2..4] == &[0x00, 0x05]
+        && &bytes[4..6] == &[0x0E, 0x00]
+        && &bytes[6..8] == &[0x14, 0x00]
+        && &bytes[14..16] == &[0x12, 0x10]
+    {
+        return Kind::Fnt;
+    }
+    if bytes.len() >= 128
+        && bytes[0] == 0x0A
+        && matches!(bytes[1], 0 | 2 | 3 | 4 | 5)
+        && matches!(bytes[2], 0 | 1)
+    {
         return Kind::Pcx;
     }
     if bytes.len() >= 18 && &bytes[bytes.len() - 18..] == b"TRUEVISION-XFILE.\0" {
@@ -210,6 +223,7 @@ fn sniff(bytes: &[u8], hint_name: &str) -> Kind {
         let codec = bytes[11];
         if (4000..=48000).contains(&rate)
             && data_size > 0
+            && data_size as usize <= bytes.len().saturating_sub(12)
             && matches!(codec, 0 | 1 | 99)
         {
             return Kind::Aud;
@@ -346,6 +360,7 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         Kind::Tga => describe_image(&bytes, &path, "TGA")?,
         Kind::Bmp => describe_image(&bytes, &path, "BMP")?,
         Kind::Pal => format!("PAL raw palette ({} bytes = {} colours)", bytes.len(), bytes.len() / 3),
+        Kind::Fnt => describe_fnt(&bytes)?,
         Kind::Unknown => format!("unknown format ({} bytes)", bytes.len()),
     };
     println!("{path}: {name}");
@@ -411,6 +426,18 @@ fn describe_aud(bytes: &[u8]) -> Result<String, String> {
         audio.sample_rate,
         audio.channels,
         audio.samples.len() / audio.channels.max(1) as usize
+    ))
+}
+
+fn describe_fnt(bytes: &[u8]) -> Result<String, String> {
+    if bytes.len() < 20 {
+        return Err("FNT: truncated".into());
+    }
+    let nchars = le_u16(bytes, 16) as usize + 1;
+    let height = bytes[18];
+    let max_width = bytes[19];
+    Ok(format!(
+        "FNT font ({nchars} glyphs, height {height}, max width {max_width}, 4bpp)"
     ))
 }
 
@@ -850,7 +877,11 @@ mod tests {
     #[test]
     fn sniff_identifies_formats() {
         assert_eq!(sniff(b"BM\x36\x00", "x.bmp"), Kind::Bmp);
-        assert_eq!(sniff(&[0x0A, 0x05, 0x01], "x.pcx"), Kind::Pcx);
+        let mut pcx = vec![0u8; 128];
+        pcx[0] = 0x0A;
+        pcx[1] = 5;
+        pcx[2] = 1;
+        assert_eq!(sniff(&pcx, "x.pcx"), Kind::Pcx);
 
         let mut tga = vec![0u8; 40];
         tga[40 - 18..].copy_from_slice(b"TRUEVISION-XFILE.\0");

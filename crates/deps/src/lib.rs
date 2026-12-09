@@ -381,7 +381,20 @@ pub fn detect_kind(name: &str, bytes: &[u8]) -> NodeKind {
     if bytes.starts_with(b"VQHD") {
         return NodeKind::Video;
     }
-    if !bytes.is_empty() && bytes[0] == 0x0A {
+    // C&C/RA FNT v3 signature (always 00 05 0e 00 14 00 after the size).
+    if bytes.len() >= 20
+        && bytes[2..4] == [0x00, 0x05]
+        && bytes[4..6] == [0x0E, 0x00]
+        && bytes[6..8] == [0x14, 0x00]
+        && bytes[14..16] == [0x12, 0x10]
+    {
+        return NodeKind::Image;
+    }
+    if bytes.len() >= 128
+        && bytes[0] == 0x0A
+        && matches!(bytes[1], 0 | 2 | 3 | 4 | 5)
+        && matches!(bytes[2], 0 | 1)
+    {
         return NodeKind::Image;
     }
     if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
@@ -396,6 +409,7 @@ pub fn detect_kind(name: &str, bytes: &[u8]) -> NodeKind {
         let data_size = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
         if (4000..=48000).contains(&rate)
             && data_size > 0
+            && data_size as usize <= bytes.len().saturating_sub(12)
             && matches!(bytes[11], 0 | 1 | 99)
         {
             return NodeKind::Audio;
@@ -544,7 +558,10 @@ mod tests {
         // it the FORM-like header? detect_kind uses extension first, so a
         // dummy payload with .VQA name is fine and stays synthetic.
         let vqa = b"FORM\x00\x00\x00\x04WVQA".to_vec();
-        let pcx: Vec<u8> = vec![0x0A, 5, 1, 8, 0, 0, 0, 0, 15, 0, 15, 0];
+        let mut pcx: Vec<u8> = vec![0u8; 128];
+    pcx[0] = 0x0A;
+    pcx[1] = 5;
+    pcx[2] = 1;
         let ini = ini_text().into_bytes();
 
         let nested_entries: Vec<(String, Vec<u8>)> =

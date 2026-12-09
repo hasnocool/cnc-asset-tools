@@ -1,0 +1,8 @@
+[package]
+name = "cnc-lcw-decode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bounds-checked Westwood LCW (Format80) decoder"
+
+[dependencies]

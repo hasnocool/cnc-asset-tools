@@ -7,5 +7,5 @@ description = "Tiberian Dawn / Red Alert SHP shape decoder and renderer"
 
 [dependencies]
 cnc-imaging = { path = "../imaging" }
-cnc_lcw = { path = "../../../CnCRemasteredRustMigration/rust/cnc_lcw" }
+cnc-lcw-decode = { path = "../lcw" }
 cnc_palette = { path = "../../../CnCRemasteredRustMigration/rust/cnc_palette" }

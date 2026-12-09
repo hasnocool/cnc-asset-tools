@@ -3,8 +3,10 @@
 Asset tools for Command & Conquer Remastered Collection (Tiberian Dawn and
 Red Alert data), in Rust. Two CLIs and two winit GUIs plus shared format
 crates. Reuses the byte-faithful transpiled crates from
-`../CnCRemasteredRustMigration` where they exist (MIX crypto, LCW, CRC,
-palette), and implements the formats that were still missing.
+`../CnCRemasteredRustMigration` where they exist (MIX crypto, CRC, palette),
+and implements the formats that were still missing. LCW decompression uses a
+new bounds-checked decoder (`crates/lcw`) so malformed assets cannot crash the
+viewer (the transpiled decoder segfaulted on random input found by `--audit`).
 
 ## Build
 
@@ -38,6 +40,8 @@ OpenRA sample assets:
 | WSA | decode + render | 9 real TD animations decode; frame-to-frame deltas coherent |
 | PCX / TGA / BMP | read (PCX/TGA/BMP) and write (PNG/TGA/BMP/PPM) | synthetic fixtures + real PCX in viewer tests |
 | PAL | raw 768-byte palette read | loose TD `TEMPERAT.PAL` |
+| FNT v3 (TD/RA fonts) | decode + glyph-atlas preview | 23 real 4bpp fonts decode and render (CCLOCAL/LOCAL.MIX) |
+| Text / INI / readme | detect + display | 583 real entries decode as text; non-text binaries show head/prefix |
 | Dependency graph | scan MIXes, entry typing, INI references, palette edges, JSON/DOT/Mermaid/tree export | Real TD CD1 scan: 16,219 nodes, 1,880 contains and 14,316 reference edges |
 
 Notes and limits (documented, not silent):
@@ -100,12 +104,30 @@ playback, or palette swatches), `p` play/pause, `x` export the current still
 to `cncdepview_preview.png`, `Esc` close preview, `f` focus the selected
 node's neighbourhood, `n` cycle archives, `t`/`g` layered/spring layout, `k`
 cycle edge filter, `/` search (Enter jumps), `r` reset view, `q` quit. Big
-graphs open focused on the first archive at a readable zoom; each layer wraps
-into a bounded grid (max 12 rows per column) and the view auto-fits.
+graphs open focused on the first archive at a readable zoom. Large categories
+under an archive collapse into `Kind xN` group nodes (e.g. `Shape x262`); click
+one to expand its members (up to 300) and click again to collapse. Each layer
+wraps into a bounded grid (max 12 rows per column), the view auto-fits the
+space left of the preview panel, and archives focus on click.
+
+### Logging and audits
+
+`cncdepview` logs to stderr, `cncdepview.log`, and an in-app panel (`l`):
+INFO for selections/preview results, WARN when the typed decoder fails and a
+fallback is tried, DEBUG for each decoder attempt and byte head (`--debug`),
+ERROR for final decode failures. `--log <path>` picks the file; `--logs` opens
+the panel at startup.
+
+`cncdepview graph.json --audit` decodes every non-video/INI node and prints
+coverage plus failure reasons. Current real TD graph: 1738/1796 decodable
+(96.8%); the 58 failures are 2 empty entries and 56 unrecognized binaries
+(custom LOCAL speech containers, 0xFA-header data, map/tile/other non-media),
+all logged with head bytes and per-decoder reasons.
 
 Headless: `cncdepview graph.json --render out.png [--preview LABEL]
-[--preview-frame N]` writes the same canvas (including the preview panel) as a
-PNG; audio is muted in that mode. `--preview` matches a node label
+[--preview-frame N] [--overview] [--select LABEL] [--expand] [--debug]
+[--logs]` writes the same canvas (including the preview panel and log panel)
+as a PNG; audio is muted in that mode. `--preview` matches a node label
 case-insensitively.
 
 ## Layout

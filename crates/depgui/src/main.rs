@@ -6,6 +6,7 @@
 //! `f` focus one-hop neighbourhood, `t` layered, `g` spring, `k` cycle edge
 //! filter, `/` search, `q` quit, `r` reset view.
 mod font;
+mod logging;
 mod preview;
 
 use std::collections::{HashSet, VecDeque};
@@ -14,6 +15,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cnc_deps::{EdgeKind, Graph, NodeKind, ScanOptions};
+use logging::{Level, Log};
 use preview::{AudioTrack, Media, Preview};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -24,6 +26,10 @@ use winit::window::{Window, WindowId};
 
 const MAX_SPRING_NODES: usize = 1200;
 const MAX_VIEW_NODES: usize = 2000;
+/// Categories with at least this many children collapse into one group node.
+const GROUP_THRESHOLD: usize = 10;
+/// Members shown when a group is expanded (keeps layout bounded).
+const GROUP_EXPAND_CAP: usize = 300;
 const NODE_W: f32 = 130.0;
 const NODE_H: f32 = 18.0;
 
@@ -31,6 +37,13 @@ const NODE_H: f32 = 18.0;
 enum LayoutKind {
     Layered,
     Spring,
+}
+
+struct Group {
+    /// Synthetic graph node index labelled `Kind ×N`.
+    node: usize,
+    members: Vec<usize>,
+    expanded: bool,
 }
 
 struct View {
@@ -56,13 +69,26 @@ struct View {
     drag_moved: bool,
     /// Decoded asset for the selected node (metadata + view/playback).
     preview: Option<Preview>,
+    groups: Vec<Group>,
+    /// Member graph index -> group index.
+    member_group: std::collections::HashMap<usize, usize>,
+    /// Session log (errors/debug, mirrored to stderr and a file).
+    log: Log,
 }
 
 fn arg_path() -> Option<String> {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        if a == "--render" || a == "--preview" || a == "--preview-frame" {
+        if a == "--render"
+            || a == "--preview"
+            || a == "--preview-frame"
+            || a == "--select"
+            || a == "--log"
+        {
             args.next();
+            continue;
+        }
+        if a == "--overview" || a == "--expand" {
             continue;
         }
         if !a.starts_with('-') {
@@ -133,7 +159,11 @@ impl View {
             drag_from: (0.0, 0.0),
             drag_moved: false,
             preview: None,
+            groups: Vec::new(),
+            member_group: std::collections::HashMap::new(),
+            log: Log::new(false, None),
         };
+        v.build_groups();
         if n > 200 {
             v.focus = true;
             v.selected = v
@@ -170,14 +200,143 @@ impl View {
             archives[(cur + 1) % archives.len()]
         };
         self.selected = Some(next);
-        self.preview = Some(Preview::load(&self.graph, next));
+        self.set_selection(Some(next));
         self.focus = true;
         self.rebuild_view();
     }
 
     fn set_selection(&mut self, hit: Option<usize>) {
         self.selected = hit;
-        self.preview = hit.map(|i| Preview::load(&self.graph, i));
+        self.preview = hit.map(|i| {
+            if self.groups.iter().any(|g| g.node == i) {
+                let label = self.graph.nodes[i].label.clone();
+                let kind = self.graph.nodes[i].kind;
+                let members = self
+                    .groups
+                    .iter()
+                    .find(|g| g.node == i)
+                    .map(|g| g.members.clone())
+                    .unwrap_or_default();
+                let samples: Vec<String> = members
+                    .iter()
+                    .take(6)
+                    .map(|&m| self.graph.nodes[m].label.clone())
+                    .collect();
+                Preview::group_summary(&label, kind, members.len(), &samples)
+            } else {
+                Preview::load(&self.graph, i)
+            }
+        });
+        if hit.is_none() {
+            self.log.info("selection cleared");
+        }
+        self.log_preview_state();
+        if self.preview.is_some() {
+            self.fit_view();
+        }
+    }
+
+    fn log_preview_state(&mut self) {
+        let Some(p) = &self.preview else { return };
+        let title = p.title.clone();
+        let summary = p.summary();
+        let diags: Vec<(Level, String)> = p
+            .diagnostics
+            .iter()
+            .map(|d| (d.level, d.msg.clone()))
+            .collect();
+        self.log.info(format!("select: {title}"));
+        self.log.info(format!("preview: {summary}"));
+        for (level, msg) in diags {
+            self.log.log(level, msg);
+        }
+    }
+
+    /// Collapse large categories under each archive into synthetic
+    /// `Kind ×N` group nodes so one archive does not flatten into hundreds
+    /// of nodes (and an unreadably wide layout).
+    fn build_groups(&mut self) {
+        let archives: Vec<usize> = self
+            .graph
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.kind == NodeKind::Archive)
+            .map(|(i, _)| i)
+            .collect();
+        for a in archives {
+            let mut by_kind: std::collections::HashMap<NodeKind, Vec<usize>> =
+                std::collections::HashMap::new();
+            for e in &self.graph.edges {
+                if e.kind != EdgeKind::Contains || e.from != cnc_deps::NodeId(a as u32) {
+                    continue;
+                }
+                let fi = e.to.0 as usize;
+                if fi == a || self.member_group.contains_key(&fi) {
+                    continue;
+                }
+                let kind = self.graph.nodes[fi].kind;
+                by_kind.entry(kind).or_default().push(fi);
+            }
+            for (kind, members) in by_kind {
+                if members.len() < GROUP_THRESHOLD {
+                    continue;
+                }
+                let label = format!("{kind:?} x{}", members.len());
+                let detail = format!("group of {} {:?} entries", members.len(), kind);
+                let node = self.graph.add_node(&label, kind, detail);
+                self.pos.push((0.0, 0.0));
+                self.graph.add_edge(
+                    cnc_deps::NodeId(a as u32),
+                    node,
+                    EdgeKind::Contains,
+                    "group".to_string(),
+                );
+                for &m in &members {
+                    self.graph.add_edge(node, cnc_deps::NodeId(m as u32), EdgeKind::Contains, "member".to_string());
+                }
+                let set: HashSet<usize> = members.iter().copied().collect();
+                self.graph.edges.retain(|e| {
+                    !(e.kind == EdgeKind::Contains
+                        && e.from == cnc_deps::NodeId(a as u32)
+                        && set.contains(&(e.to.0 as usize)))
+                });
+                let gi = self.groups.len();
+                for &m in &members {
+                    self.member_group.insert(m, gi);
+                }
+                self.groups.push(Group { node: node.0 as usize, members, expanded: false });
+            }
+        }
+    }
+
+    fn display_children(&self, node: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for e in &self.graph.edges {
+            if e.kind != EdgeKind::Contains || e.from != cnc_deps::NodeId(node as u32) {
+                continue;
+            }
+            let fi = e.to.0 as usize;
+            let disp = self
+                .member_group
+                .get(&fi)
+                .map(|&g| self.groups[g].node)
+                .unwrap_or(fi);
+            if seen.insert(disp) {
+                out.push(disp);
+            }
+        }
+        out
+    }
+
+    fn toggle_group(&mut self, node: usize) -> bool {
+        if let Some(gi) = self.groups.iter().position(|g| g.node == node) {
+            self.groups[gi].expanded = !self.groups[gi].expanded;
+            true
+        } else {
+            false
+        }
     }
 
     fn preview_panel_width(&self) -> usize {
@@ -191,33 +350,53 @@ impl View {
             .copied()
             .filter(|&i| self.graph.nodes[i].kind == NodeKind::Archive)
             .collect();
-        if archives.is_empty() {
-            self.visible.iter().copied().take(1).collect()
-        } else {
+        if !archives.is_empty() {
             archives
+        } else if let Some(sel) = self.selected.filter(|s| self.visible.contains(s)) {
+            vec![sel]
+        } else {
+            self.visible.iter().copied().take(1).collect()
         }
     }
 
     fn rebuild_view(&mut self) {
         self.visible.clear();
+        let mut seen = HashSet::new();
         if self.focus {
             if let Some(sel) = self.selected {
-                let mut seen = HashSet::new();
+                self.visible.push(sel);
                 seen.insert(sel);
-                let mut q = VecDeque::new();
-                q.push_back((sel, 0usize));
-                while let Some((id, depth)) = q.pop_front() {
-                    if self.visible.len() >= MAX_VIEW_NODES {
-                        break;
+                if let Some(gi) = self.groups.iter().position(|g| g.node == sel) {
+                    let g = &self.groups[gi];
+                    if g.expanded {
+                        for &m in g.members.iter().take(GROUP_EXPAND_CAP) {
+                            if seen.insert(m) {
+                                self.visible.push(m);
+                            }
+                        }
                     }
-                    self.visible.push(id);
-                    if depth >= 1 {
-                        continue;
+                } else if self
+                    .graph
+                    .nodes
+                    .get(sel)
+                    .map(|n| n.kind == NodeKind::Archive)
+                    .unwrap_or(false)
+                {
+                    for c in self.display_children(sel) {
+                        if seen.insert(c) {
+                            self.visible.push(c);
+                        }
                     }
-                    for (_e, far) in self.graph.neighbors(cnc_deps::NodeId(id as u32)) {
+                } else {
+                    for (_e, far) in self.graph.neighbors(cnc_deps::NodeId(sel as u32)) {
                         let fi = far.id.0 as usize;
-                        if seen.insert(fi) {
-                            q.push_back((fi, depth + 1));
+                        let disp = self
+                            .member_group
+                            .get(&fi)
+                            .map(|&g| self.groups[g].node)
+                            .unwrap_or(fi);
+                        if seen.insert(disp) {
+                            self.visible.push(disp);
                         }
                     }
                 }
@@ -225,45 +404,63 @@ impl View {
             } else {
                 self.visible.extend(0..self.graph.nodes.len().min(MAX_VIEW_NODES));
             }
-        } else if self.graph.nodes.len() > MAX_VIEW_NODES {
-            // Big graph overview: every archive, then their immediate
-            // neighbors until the cap, instead of an arbitrary id range.
-            for (i, n) in self.graph.nodes.iter().enumerate() {
-                if n.kind == NodeKind::Archive && self.visible.len() < MAX_VIEW_NODES {
-                    self.visible.push(i);
+        } else if self.graph.nodes.len() <= 400 && self.groups.is_empty() {
+            self.visible.extend(0..self.graph.nodes.len());
+        } else {
+            let archives: Vec<usize> = self
+                .graph
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.kind == NodeKind::Archive)
+                .map(|(i, _)| i)
+                .collect();
+            for &a in &archives {
+                if seen.insert(a) {
+                    self.visible.push(a);
                 }
             }
-            let archives = self.visible.clone();
-            'fill: for a in archives {
-                for (_e, far) in self.graph.neighbors(cnc_deps::NodeId(a as u32)) {
-                    let fi = far.id.0 as usize;
-                    if !self.visible.contains(&fi) {
-                        self.visible.push(fi);
-                        if self.visible.len() >= MAX_VIEW_NODES {
-                            break 'fill;
-                        }
+            'outer: for &a in &archives {
+                for c in self.display_children(a) {
+                    if self.visible.len() >= MAX_VIEW_NODES {
+                        break 'outer;
+                    }
+                    if seen.insert(c) {
+                        self.visible.push(c);
                     }
                 }
             }
             self.visible.sort_unstable();
-            self.visible.dedup();
-        } else {
-            self.visible.extend(0..self.graph.nodes.len());
         }
         if self.focus {
-            let label = self
-                .selected
-                .map(|i| self.graph.nodes[i].label.clone())
-                .unwrap_or_default();
+            if let Some(sel) = self.selected {
+                if let Some(g) = self.groups.iter().find(|g| g.node == sel) {
+                    self.status = if g.expanded {
+                        format!(
+                            "group {}: showing {}/{} members (click to collapse, Esc closes)",
+                            self.graph.nodes[sel].label,
+                            g.members.len().min(GROUP_EXPAND_CAP),
+                            g.members.len()
+                        )
+                    } else {
+                        format!(
+                            "group {}: {} members (click to expand)",
+                            self.graph.nodes[sel].label,
+                            g.members.len()
+                        )
+                    };
+                } else {
+                    let label = self.graph.nodes[sel].label.clone();
+                    self.status = format!(
+                        "focus: {label} ({} groups) - f unfocus, n next archive",
+                        self.display_children(sel).len()
+                    );
+                }
+            }
+        } else {
             self.status = format!(
-                "focus: {label} ({} nodes) - f unfocus, a next archive",
+                "grouped overview: archives + categories ({} nodes) - click a KIND xN group to expand",
                 self.visible.len()
-            );
-        } else if self.graph.nodes.len() > MAX_VIEW_NODES {
-            self.status = format!(
-                "showing {} of {} nodes: archives + neighbors (select + f to focus)",
-                self.visible.len(),
-                self.graph.nodes.len()
             );
         }
         self.layout();
@@ -407,7 +604,10 @@ impl View {
             max.0 = max.0.max(self.pos[i].0 + NODE_W);
             max.1 = max.1.max(self.pos[i].1 + NODE_H);
         }
-        let (w, h) = self.viewport;
+        let (mut w, h) = self.viewport;
+        if self.preview.is_some() {
+            w = (w - self.preview_panel_width() as f32).max(240.0);
+        }
         let zoom = ((w - 80.0) / (max.0 - min.0 + 1.0))
             .min((h - 140.0) / (max.1 - min.1 + 1.0))
             .clamp(0.02, 2.5);
@@ -803,8 +1003,19 @@ fn draw_preview(canvas: &mut Canvas, v: &View) {
             canvas.text(ax + 6, ay + 6, &format!("MIX archive: {entries} entries"), 0x00_CC_CC_DD);
             canvas.text(ax + 6, ay + 20, "click an entry node to preview it", 0x00_88_88_AA);
         }
-        Media::Text => {
-            canvas.text(ax + 6, ay + 6, "no visual media (metadata above)", 0x00_AA_AA_CC);
+        Media::Text { lines } => {
+            if lines.is_empty() {
+                canvas.text(ax + 6, ay + 6, "no visual media (metadata above)", 0x00_AA_AA_CC);
+            } else {
+                let max_lines = ((ah - 8) / 10).max(1) as usize;
+                let cols = (aw / 8).max(8) as usize;
+                let mut yy = ay + 4;
+                for line in lines.iter().take(max_lines) {
+                    let text: String = line.chars().take(cols).collect();
+                    canvas.text(ax + 4, yy, &text, 0x00_CC_DD_CC);
+                    yy += 10;
+                }
+            }
         }
         Media::Error(e) => {
             let mut yy = ay + 6;
@@ -813,6 +1024,35 @@ fn draw_preview(canvas: &mut Canvas, v: &View) {
                 yy += 10;
             }
         }
+    }
+}
+
+fn draw_log(canvas: &mut Canvas, v: &View) {
+    if !v.log.visible {
+        return;
+    }
+    let area_w = if v.preview.is_some() {
+        v.preview_panel_width()
+    } else {
+        canvas.w
+    };
+    let h = (canvas.h / 3).clamp(150, 360) as i64;
+    let y0 = canvas.h.saturating_sub(h as usize) as i64;
+    canvas.rect(0, y0, area_w as i64, h, 0x00_0C_0C_12);
+    canvas.outline(0, y0, area_w as i64, h, 0x00_33_33_44);
+    canvas.text(8, y0 + 6, "LOG  l: close  --debug for verbose  file: cncdepview.log", 0x00_FF_E0_6C);
+    let max_lines = ((h - 24) / 10).max(1) as usize;
+    let show = &v.log.lines[..];
+    let start = show.len().saturating_sub(max_lines);
+    for (n, line) in show[start..].iter().enumerate() {
+        let color = match line.level {
+            Level::Debug => 0x00_77_77_88,
+            Level::Info => 0x00_AA_AA_CC,
+            Level::Warn => 0x00_FF_E0_6C,
+            Level::Error => 0x00_FF_6C_6C,
+        };
+        let text: String = line.text.chars().take((area_w - 16) / 8).collect();
+        canvas.text(8, y0 + 20 + n as i64 * 10, &text, color);
     }
 }
 
@@ -889,6 +1129,7 @@ fn draw_view(canvas: &mut Canvas, v: &View) {
         0x00_77_77_88,
     );
     draw_preview(canvas, v);
+    draw_log(canvas, v);
 }
 
 struct App {
@@ -896,6 +1137,9 @@ struct App {
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     cursor: (f32, f32),
+    debug: bool,
+    logfile: Option<String>,
+    show_logs: bool,
 }
 
 impl App {
@@ -964,14 +1208,17 @@ impl App {
                         'f' => {
                             v.focus = !v.focus;
                             v.rebuild_view();
+                            v.log.info(format!("focus: {}", if v.focus { "on" } else { "off" }));
                         }
                         't' => {
                             v.layout = LayoutKind::Layered;
                             v.layout();
+                            v.log.info("layout: layered");
                         }
                         'g' => {
                             v.layout = LayoutKind::Spring;
                             v.layout();
+                            v.log.info("layout: spring");
                         }
                         'k' => {
                             v.filter = match v.filter {
@@ -983,6 +1230,10 @@ impl App {
                                 Some(EdgeKind::Video) => Some(EdgeKind::Remap),
                                 Some(EdgeKind::Remap) => None,
                             };
+                            v.log.info(format!(
+                                "edge filter: {}",
+                                v.filter.map(edge_name).unwrap_or("all")
+                            ));
                         }
                         '/' => {
                             v.searching = true;
@@ -993,16 +1244,27 @@ impl App {
                             v.selected = None;
                             v.preview = None;
                             v.rebuild_view();
+                            v.log.info("view reset");
                         }
                         '+' | '=' => v.zoom = (v.zoom * 1.15).min(4.0),
                         '-' => v.zoom = (v.zoom / 1.15).max(0.1),
-                        'n' | 'N' => v.next_archive(),
+                        'n' | 'N' => {
+                            v.next_archive();
+                            v.log.info(v.status.clone());
+                        }
                         'p' | 'P' => {
                             if let Some(pr) = &mut v.preview {
                                 pr.toggle_play();
+                                v.log.info("playback toggled");
                             }
                         }
-                        'x' | 'X' => export_preview(v),
+                        'x' | 'X' => {
+                            export_preview(v);
+                            v.log.info(v.status.clone());
+                        }
+                        'l' | 'L' => {
+                            v.log.visible = !v.log.visible;
+                        }
                         'a' | 'A' => v.pan.0 += 40.0,
                         'd' | 'D' => v.pan.0 -= 40.0,
                         'w' | 'W' => v.pan.1 += 40.0,
@@ -1073,7 +1335,27 @@ impl ApplicationHandler for App {
         if self.view.is_none() {
             match arg_path() {
                 Some(path) => match load_graph(&path) {
-                    Ok(g) => self.view = Some(View::new(g)),
+                    Ok(g) => {
+                        let mut v = View::new(g);
+                        v.log = Log::new(
+                            self.debug,
+                            Some(self.logfile.as_deref().unwrap_or("cncdepview.log")),
+                        );
+                        v.log.visible = self.show_logs;
+                        v.log.info(format!(
+                            "loaded graph: {} nodes, {} edges from {path}",
+                            v.graph.nodes.len(),
+                            v.graph.edges.len()
+                        ));
+                        v.log.info(format!(
+                            "category groups: {} (threshold 10, expand cap 300)",
+                            v.groups.len()
+                        ));
+                        if self.debug {
+                            v.log.debug("debug logging enabled");
+                        }
+                        self.view = Some(v);
+                    }
                     Err(e) => {
                         eprintln!("cncdepview: {e}");
                         event_loop.exit();
@@ -1135,6 +1417,10 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 if let Some(v) = self.view.as_mut() {
+                    v.log.debug(format!(
+                        "mouse Left {state:?} at ({:.0},{:.0})",
+                        self.cursor.0, self.cursor.1
+                    ));
                     match state {
                         ElementState::Pressed => {
                             v.dragging = true;
@@ -1150,6 +1436,17 @@ impl ApplicationHandler for App {
                                 } else {
                                     v.hit_test(self.cursor.0, self.cursor.1)
                                 };
+                                let is_group = hit
+                                    .map(|i| v.groups.iter().any(|g| g.node == i))
+                                    .unwrap_or(false);
+                                if let (true, Some(i)) = (is_group, hit) {
+                                    v.toggle_group(i);
+                                    v.focus = true;
+                                } else if let Some(i) = hit {
+                                    if v.graph.nodes[i].kind == NodeKind::Archive {
+                                        v.focus = true;
+                                    }
+                                }
                                 v.set_selection(hit);
                                 if v.focus {
                                     v.rebuild_view();
@@ -1176,6 +1473,12 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                if let Some(v) = self.view.as_mut() {
+                    v.log.debug(format!(
+                        "key {:?} {:?}",
+                        event.logical_key, event.state
+                    ));
+                }
                 if event.state == ElementState::Pressed {
                     if let Key::Named(NamedKey::Escape) = event.logical_key {
                         if let Some(v) = self.view.as_mut() {
@@ -1196,6 +1499,9 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::DroppedFile(path) => {
+                if let Some(v) = self.view.as_mut() {
+                    v.log.info(format!("dropped file: {}", path.display()));
+                }
                 match load_graph(&path.to_string_lossy()) {
                     Ok(g) => {
                         self.view = Some(View::new(g));
@@ -1211,11 +1517,105 @@ impl ApplicationHandler for App {
     }
 }
 
+
+fn run_audit(path: &str, debug: bool, logfile: Option<String>) {
+    match load_graph(path) {
+        Ok(graph) => {
+            let mut v = View::new(graph);
+            v.log = Log::new(debug, Some(logfile.as_deref().unwrap_or("cncdepview.log")));
+            v.log.info(format!("audit start: {path}"));
+            let skip: HashSet<usize> = v.groups.iter().map(|g| g.node).collect();
+            let total = v.graph.nodes.len();
+            let mut decoded = 0usize;
+            let mut failed = 0usize;
+            let mut by: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            let mut reasons: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            let mut samples: Vec<(String, String)> = Vec::new();
+            for idx in 0..total {
+                if skip.contains(&idx) {
+                    continue;
+                }
+                let kind = v.graph.nodes[idx].kind;
+                if matches!(
+                    kind,
+                    NodeKind::Archive | NodeKind::Video | NodeKind::IniKey | NodeKind::IniSection
+                ) {
+                    continue;
+                }
+                let label = v.graph.nodes[idx].label.clone();
+                let p = Preview::load_with(&v.graph, idx, false);
+                match &p.media {
+                    Media::Error(e) => {
+                        failed += 1;
+                        *reasons.entry(e.clone()).or_insert(0) += 1;
+                        if samples.len() < 25 {
+                            let head = p
+                                .meta
+                                .iter()
+                                .find(|m| m.starts_with("head:"))
+                                .cloned()
+                                .unwrap_or_default();
+                            samples.push((
+                                format!("{:?} {} {}", kind, label, head),
+                                e.clone(),
+                            ));
+                        }
+                        v.log
+                            .error(format!("audit fail {:?} {}: {}", kind, label, e));
+                    }
+                    _ => {
+                        decoded += 1;
+                        let key = p
+                            .summary()
+                            .split([' ', ':'])
+                            .next()
+                            .unwrap_or("other")
+                            .to_string();
+                        *by.entry(key).or_insert(0) += 1;
+                    }
+                }
+            }
+            println!(
+                "audit: {} checked, decoded {}, failed {} (Video/Ini nodes skipped)",
+                decoded + failed,
+                decoded,
+                failed
+            );
+            for (k, n) in &by {
+                println!("  decoded {k}: {n}");
+            }
+            println!("  failure reasons:");
+            for (r, n) in &reasons {
+                println!("   {n:5}  {r}");
+            }
+            for (who, e) in &samples {
+                println!("  fail {who}: {e}");
+            }
+            v.log.info(format!(
+                "audit: decoded {decoded}, failed {failed}"
+            ));
+            if let Some(f) = v.log.file_path() {
+                eprintln!("audit log: {f}");
+            }
+        }
+        Err(e) => eprintln!("cncdepview: {e}"),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut render: Option<String> = None;
     let mut preview_arg: Option<String> = None;
     let mut preview_frame: Option<usize> = None;
+    let mut select_arg: Option<String> = None;
+    let mut overview = false;
+    let mut expand = false;
+    let mut debug = false;
+    let mut logs = false;
+    let mut audit = false;
+    let mut logfile: Option<String> = None;
     let mut path: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1234,10 +1634,53 @@ fn main() {
             i += 2;
             continue;
         }
+        if args[i] == "--select" {
+            select_arg = args.get(i + 1).cloned();
+            i += 2;
+            continue;
+        }
+        if args[i] == "--overview" {
+            overview = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--expand" {
+            expand = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--debug" {
+            debug = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--logs" {
+            logs = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--audit" {
+            audit = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--log" {
+            logfile = args.get(i + 1).cloned();
+            i += 2;
+            continue;
+        }
         if path.is_none() && !args[i].starts_with('-') {
             path = Some(args[i].clone());
         }
         i += 1;
+    }
+    if audit {
+        let Some(path) = path else {
+            eprintln!("usage: cncdepview <graph.json | asset-root> --audit");
+            return;
+        };
+        run_audit(&path, debug, logfile);
+        return;
     }
     if let Some(out) = render {
         let Some(path) = path else {
@@ -1247,8 +1690,39 @@ fn main() {
         match load_graph(&path) {
             Ok(graph) => {
                 let mut v = View::new(graph);
+                v.log = Log::new(debug, Some(logfile.as_deref().unwrap_or("cncdepview.log")));
+                v.log.visible = logs;
+                v.log.info(format!(
+                    "loaded graph: {} nodes, {} edges from {path}",
+                    v.graph.nodes.len(),
+                    v.graph.edges.len()
+                ));
+                v.log.info(format!("category groups: {}", v.groups.len()));
                 v.viewport = (1600.0, 1000.0);
                 v.layout();
+                if overview {
+                    v.focus = false;
+                    v.selected = None;
+                    v.preview = None;
+                    v.rebuild_view();
+                }
+                if let Some(label) = &select_arg {
+                    if let Some(i) = v
+                        .graph
+                        .nodes
+                        .iter()
+                        .position(|n| n.label.eq_ignore_ascii_case(label) || n.label == *label)
+                    {
+                        v.focus = true;
+                        if expand {
+                            v.toggle_group(i);
+                        }
+                        v.set_selection(Some(i));
+                        v.rebuild_view();
+                    } else {
+                        eprintln!("no node labeled {label:?}");
+                    }
+                }
                 if let Some(label) = &preview_arg {
                     match v.graph.nodes.iter().position(|n| n.label.eq_ignore_ascii_case(label) || n.label == *label) {
                         Some(i) => {
@@ -1262,6 +1736,7 @@ fn main() {
                                 }
                             }
                             v.preview = Some(p);
+                            v.log_preview_state();
                         }
                         None => eprintln!("no node labeled {label:?}"),
                     }
@@ -1284,6 +1759,9 @@ fn main() {
         window: None,
         surface: None,
         cursor: (0.0, 0.0),
+        debug,
+        logfile,
+        show_logs: logs,
     };
     event_loop.run_app(&mut app).expect("run app");
 }
@@ -1356,15 +1834,39 @@ mod layout_tests {
         g
     }
 
+    fn archive_graph(n: usize) -> Graph {
+        let mut g = Graph::default();
+        for i in 0..n {
+            g.add_node(&format!("A{i:04}.MIX"), NodeKind::Archive, "");
+        }
+        g
+    }
+
+    #[test]
+    fn large_category_fans_collapse_into_groups() {
+        let g = fan_graph(300);
+        let mut v = View::new(g);
+        assert_eq!(v.groups.len(), 1);
+        assert_eq!(v.visible.len(), 2, "archive + one group node");
+        let group = v.groups[0].node;
+        assert!(v.graph.nodes[group].label.contains("x300"));
+        v.focus = true;
+        v.selected = Some(group);
+        v.toggle_group(group);
+        v.rebuild_view();
+        assert_eq!(v.visible.len(), 301, "expanded group shows its members");
+    }
+
     #[test]
     fn layered_layout_wraps_tall_layers() {
-        let g = fan_graph(300);
-        let v = View::new(g);
+        let g = archive_graph(300);
+        let mut v = View::new(g);
+        v.focus = false;
+        v.rebuild_view();
         let ys: Vec<f32> = v.visible.iter().map(|&i| v.pos[i].1).collect();
         let min_y = ys.iter().cloned().fold(f32::MAX, f32::min);
         let max_y = ys.iter().cloned().fold(f32::MIN, f32::max);
-        // 32 rows max instead of 300 in one endless column.
-        assert!(max_y - min_y <= 32.0 * (NODE_H + 9.0) + 1.0, "height {}", max_y - min_y);
+        assert!(max_y - min_y <= 12.0 * (NODE_H + 9.0) + 1.0, "height {}", max_y - min_y);
         let xs: Vec<f32> = v.visible.iter().map(|&i| v.pos[i].0).collect();
         let min_x = xs.iter().cloned().fold(f32::MAX, f32::min);
         let max_x = xs.iter().cloned().fold(f32::MIN, f32::max);
@@ -1373,13 +1875,28 @@ mod layout_tests {
 
     #[test]
     fn auto_fit_keeps_every_node_on_screen() {
-        let g = fan_graph(300);
-        let v = View::new(g);
+        let g = archive_graph(300);
+        let mut v = View::new(g);
+        v.focus = false;
+        v.rebuild_view();
         let (w, h) = v.viewport;
         for &i in &v.visible {
             let (x, y) = v.screen_pos(i);
             assert!(x >= -1.0 && x <= w + 1.0, "x {x} outside 0..{w}");
             assert!(y >= -1.0 && y <= h + 1.0, "y {y} outside 0..{h}");
         }
+    }
+
+    #[test]
+    fn group_toggle_returns_members() {
+        let g = fan_graph(120);
+        let mut v = View::new(g);
+        let group = v.groups[0].node;
+        assert!(v.graph.nodes[group].label.contains("x120"));
+        v.selected = Some(group);
+        v.focus = true;
+        assert!(v.toggle_group(group));
+        v.rebuild_view();
+        assert!(v.visible.len() > 2);
     }
 }
