@@ -22,7 +22,7 @@ Binaries (in `target/release/`):
 | `cncassets` | CLI: MIX list/extract/create/find, SHP info/render, AUD info/decode, VQA info/decode, WSA decode, image convert, inspect, install discovery |
 | `cncviewer` | GUI: MIX browser, SHP/WSA/VQA playback, PCX/TGA/BMP view, AUD waveform, PAL grid |
 | `cncdeps` | CLI: build/query/export the asset dependency graph |
-| `cncdepview` | GUI: interactive dependency graph plus asset preview/playback (SHP/WSA/VQA/images, AUD waveforms with audio, palettes, MIX metadata) |
+| `cncdepview` | GUI: interactive dependency graph plus asset preview/playback (SHP/WSA/VQA/images, AUD waveforms with audio playhead/time, palettes, MIX metadata) |
 
 ![cncdepview archive focus](docs/depview.png)
 
@@ -33,11 +33,13 @@ OpenRA sample assets:
 
 | Format | Status | Evidence |
 |---|---|---|
-| MIX (classic + Remastered encrypted/digest) | read, extract, create (classic writer) | Real encrypted `MAIN.MIX`/`CONQUER.MIX` indexes decrypt with the game RSA key from `const.cpp`; nested archives parse |
+| MIX (classic + Remastered encrypted/digest) | read, extract, create (classic writer) | Header size is the data-section length (verified on all 131 classic archives); encrypted indexes decrypt with the game RSA key, start after the 8-byte-padded cipher region, and honour the trailing SHA-1 digest flag; nested archives parse in memory |
 | SHP (TD/RA) | decode + render | 265 real TD shapes decode; LCW, XOR-base and XOR-chain frames; OpenRA `afld.shp` renders |
 | AUD (chunked, IMA + Westwood ADPCM) | decode + WAV | Real TD `AUD.MIX` entry sample-identical to ffmpeg (1,059,486 samples) |
 | VQA v1/v2 (FORM/WVQA, pal8) | decode video + SND2 audio | `SIZZLE.VQA` (451 frames) and a TD movie (251 frames) pixel-identical to ffmpeg on sampled frames; decoded audio bit-identical (379,994 samples) |
 | WSA | decode + render | 9 real TD animations decode; frame-to-frame deltas coherent |
+| Remastered LORES1/HIRES1 payloads | decode as SHP | 22/22 entries decode: low/high-res pairs (32x24 / 64x48) and two 50x39 animations; trailing zero sentinels are accepted |
+| Terrain tilesets (TD C&C + Red Alert) | decode + map/atlas render | 24x24 indexed icons; TD `TEMPERAT.MIX` and RA nested template archives decode; RA map dims/icon map/land-type colour map parsed |
 | PCX / TGA / BMP | read (PCX/TGA/BMP) and write (PNG/TGA/BMP/PPM) | synthetic fixtures + real PCX in viewer tests |
 | PAL | raw 768-byte palette read | loose TD `TEMPERAT.PAL` |
 | FNT v3 (TD/RA fonts) | decode + glyph-atlas preview | 23 real 4bpp fonts decode and render (CCLOCAL/LOCAL.MIX) |
@@ -49,11 +51,16 @@ Notes and limits (documented, not silent):
 - VQA version 3 (15-bit high-colour) is rejected with `Unsupported`.
 - VQA palettes can change mid-stream; `Animation::frame_palettes` carries the
   per-frame palette, and both frontends use it.
-- MIX writing is classic (unencrypted) only. Reading handles both digest and
-  encrypted indexes.
-- The Remastered-specific `LORES1/HIRES1` archives from the RA data tree
-  contain payloads that do not match TD/RA SHP/AUD/VQA/WSA signatures; they
-  are surfaced as untyped entries.
+- MIX writing is classic (unencrypted) only and writes the real Westwood
+  data-section size field. Reading handles classic, plain newer, encrypted and
+  digest-bearing headers.
+- Remastered `LORES1/HIRES1` payloads are standard TD/RA SHPs (32x24/64x48
+  low/high pairs plus two 50x39 animations); all 22 decode, including the
+  zero-offset sentinel table entries.
+- Remaining full-install untyped blobs are non-media/proprietary families, all
+  logged by `--audit`: 0xFA-header payloads, FF00 8 KiB masks, 320x200
+  screen-media records (`40 01 c8 00`), `00000F01` tables, increasing-u16
+  offset tables, and XCC text headers with binary tails.
 - WSA has no frame-rate field; the decoder reports 15 fps.
 - Audio stereo layout follows the interleaved Westwood convention; mono is
   the verified path.
@@ -118,15 +125,16 @@ fallback is tried, DEBUG for each decoder attempt and byte head (`--debug`),
 ERROR for final decode failures. `--log <path>` picks the file; `--logs` opens
 the panel at startup.
 
-`cncdepview graph.json --audit` decodes every non-video/INI node and prints
-coverage plus failure reasons. Current real TD graph: 1738/1796 decodable
-(96.8%); the 58 failures are 2 empty entries and 56 unrecognized binaries
-(custom LOCAL speech containers, 0xFA-header data, map/tile/other non-media),
-all logged with head bytes and per-decoder reasons.
+`cncdepview graph.json --audit` decodes every unique media asset, videos
+included, with per-asset DEBUG diagnostics, and prints coverage plus failure
+reasons. Full Remastered install (TD+RA, nested encrypted archives, deduped):
+**4031/4384 unique assets decode (91.9%)**; 352 untyped binaries and 1 empty
+entry remain, all logged with head bytes and per-decoder reasons. LORES1/HIRES1
+payloads all decode as SHP; terrain tilesets decode via the tileset decoder.
 
 Headless: `cncdepview graph.json --render out.png [--preview LABEL]
-[--preview-frame N] [--overview] [--select LABEL] [--expand] [--debug]
-[--logs]` writes the same canvas (including the preview panel and log panel)
+[--preview-frame N] [--overview] [--select LABEL] [--expand] [--audio-position SECS]
+[--debug] [--logs]` writes the same canvas (including the preview panel and log panel)
 as a PNG; audio is muted in that mode. `--preview` matches a node label
 case-insensitively.
 
@@ -144,3 +152,11 @@ crates/deps      dependency graph model, scanner, INI resolution, exporters
 crates/depcli    `cncdeps`
 crates/depgui    `cncdepview`
 ```
+
+## Prerequisites
+
+This repo depends on sibling crates in `CnCRemasteredRustMigration`
+(`cnc_palette`, `cnc_crc`, `cnc_pkstraw`, `cnc_blwstraw`) via relative
+path dependencies (`../../../CnCRemasteredRustMigration/rust/...`).
+Clone that repo as a sibling directory (`~/Projects/CnCRemasteredRustMigration`)
+or builds will fail. These are not vendored.
