@@ -1,2 +1,59 @@
 /target
 /cncdepview.log
+
+# === generated files & caches (standard) ===
+# Rust
+/target/
+**/target/
+Cargo.lock
+**/Cargo.lock
+*.rs.bk
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+htmlcov/
+.coverage
+*.egg-info/
+.installed.cfg
+# JS/TS
+node_modules/
+dist/
+build/
+.next/
+.nuxt/
+.cache/
+.eslintcache
+*.tsbuildinfo
+# Editors / IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+# OS
+.DS_Store
+Thumbs.db
+# Logs & scratch
+*.log
+/tmp/
+# Secrets & local state (never commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+# Tool state
+.omo/
+.harn/
+.autohand/
+# Caches / misc generated
+.cache/
+*.tmp
+*.bak
