@@ -1,0 +1,9 @@
+[package]
+name = "cnc-tileset"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Westwood C&C/TD and Red Alert 24x24 terrain tileset decoders and renderer"
+
+[dependencies]
+cnc-imaging = { path = "../imaging" }

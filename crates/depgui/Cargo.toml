@@ -10,6 +10,7 @@ name = "cncdepview"
 path = "src/main.rs"
 
 [dependencies]
+cnc-tileset = { path = "../tileset" }
 cnc-vqa = { path = "../vqa" }
 cnc-aud = { path = "../aud" }
 cnc-shp = { path = "../shp" }

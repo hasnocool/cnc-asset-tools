@@ -10,6 +10,7 @@ name = "cncassets"
 path = "src/main.rs"
 
 [dependencies]
+cnc-tileset = { path = "../tileset" }
 cnc-imaging = { path = "../imaging" }
 cnc-shp = { path = "../shp" }
 cnc-mix = { path = "../mix" }
