@@ -74,7 +74,13 @@ pub fn scan_root(root: &Path, opts: &ScanOptions) -> Result<Graph, DepError> {
         derive_ini_references(&mut g, &entry_by_id, &mut entry_names);
         derive_palette_edges(&mut g, &entry_by_id, &entry_names);
     }
-    Ok(g)
+        if opts.max_entries > 0 && entry_count >= opts.max_entries {
+        eprintln!(
+            "cncdeps: entry cap {} reached; some entries were not scanned (use --max-entries)",
+            opts.max_entries
+        );
+    }
+Ok(g)
 }
 
 fn collect_mixes(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -134,47 +140,38 @@ fn scan_archive_entries(
         entry_by_id.entry(entry.id).or_insert(node);
 
         if kind == NodeKind::Archive && depth + 1 < MAX_MIX_DEPTH {
-            recurse_nested(
-                g,
-                archive,
-                entry.id,
-                node,
-                depth + 1,
-                entry_by_id,
-                entry_count,
-                opts,
-            );
+            if let Ok(nested) = MixArchive::from_data(bytes.to_vec()) {
+                recurse_entries(
+                    g,
+                    &nested,
+                    archive.path(),
+                    &[entry.id],
+                    node,
+                    depth + 1,
+                    entry_by_id,
+                    entry_count,
+                    opts,
+                );
+            }
         }
     }
 }
 
-/// A MIX entry that sniffs as a MIX: write its bytes to a temp file,
-/// open, recurse.
-fn recurse_nested(
+/// Recurse through one nested archive level. `chain` is the id path from the
+/// root archive to `nested`; append each sub id so every detail is readable
+/// regardless of depth.
+#[allow(clippy::too_many_arguments)]
+fn recurse_entries(
     g: &mut Graph,
-    outer: &MixArchive,
-    outer_entry_id: u32,
+    nested: &MixArchive,
+    root_path: &Path,
+    chain: &[u32],
     outer_node: NodeId,
     depth: usize,
     entry_by_id: &mut HashMap<u32, NodeId>,
     entry_count: &mut usize,
     opts: &ScanOptions,
 ) {
-    let bytes = match outer.read(outer_entry_id) {
-        Some(b) => b.to_vec(),
-        None => return,
-    };
-    let tmp = match write_temp_mix(&bytes) {
-        Ok(t) => t,
-        Err(_) => return,
-    };
-    let nested = match MixArchive::open(&tmp) {
-        Ok(a) => a,
-        Err(_) => {
-            let _ = std::fs::remove_file(&tmp);
-            return;
-        }
-    };
     for sub in nested.entries() {
         if opts.max_entries > 0 && *entry_count >= opts.max_entries {
             break;
@@ -183,45 +180,45 @@ fn recurse_nested(
         let sub_bytes = nested.read(sub.id).unwrap_or(&[]);
         let kind = detect_kind("", sub_bytes);
         let label = format!("{:08X}", sub.id);
+        let mut node_chain = chain.to_vec();
+        node_chain.push(sub.id);
+        let chain_text = node_chain
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join("!");
         let detail = format!(
-            "{}!{:08X} offset={} size={}",
-            outer.path().display(),
-            outer_entry_id,
+            "{}:{} offset={} size={}",
+            root_path.display(),
+            chain_text,
             sub.offset,
             sub.size
         );
         let node = g.add_node(label, kind, detail);
-        g.add_edge(outer_node, node, EdgeKind::Contains, format!("nested offset {}", sub.offset));
+        g.add_edge(
+            outer_node,
+            node,
+            EdgeKind::Contains,
+            format!("nested offset {}", sub.offset),
+        );
         entry_by_id.entry(sub.id).or_insert(node);
 
         if kind == NodeKind::Archive && depth + 1 < MAX_MIX_DEPTH {
-            // Nested-in-nested: recurse using the temp archive directly.
-            recurse_nested(
-                g,
-                &nested,
-                sub.id,
-                node,
-                depth + 1,
-                entry_by_id,
-                entry_count,
-                opts,
-            );
+            if let Ok(inner) = MixArchive::from_data(sub_bytes.to_vec()) {
+                recurse_entries(
+                    g,
+                    &inner,
+                    root_path,
+                    &node_chain,
+                    node,
+                    depth + 1,
+                    entry_by_id,
+                    entry_count,
+                    opts,
+                );
+            }
         }
     }
-    let _ = std::fs::remove_file(&tmp);
-}
-
-/// Write `bytes` to a unique temp file, return its path.
-fn write_temp_mix(bytes: &[u8]) -> std::io::Result<PathBuf> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut p = std::env::temp_dir();
-    p.push(format!("cncdeps-nested-{}-{nanos}.mix", std::process::id()));
-    std::fs::write(&p, bytes)?;
-    Ok(p)
 }
 
 /// Derive INI reference edges: INI text found inside archives yields

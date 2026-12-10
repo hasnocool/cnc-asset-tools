@@ -163,6 +163,7 @@ enum Kind {
     Bmp,
     Pal,
     Fnt,
+    Tileset,
     Unknown,
 }
 
@@ -194,6 +195,9 @@ fn sniff(bytes: &[u8], hint_name: &str) -> Kind {
     let hint = hint_name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
         return Kind::Bmp;
+    }
+    if cnc_tileset::looks_like(bytes) {
+        return Kind::Tileset;
     }
     if bytes.len() >= 20
         && &bytes[2..4] == &[0x00, 0x05]
@@ -361,6 +365,7 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         Kind::Bmp => describe_image(&bytes, &path, "BMP")?,
         Kind::Pal => format!("PAL raw palette ({} bytes = {} colours)", bytes.len(), bytes.len() / 3),
         Kind::Fnt => describe_fnt(&bytes)?,
+        Kind::Tileset => describe_tileset(&bytes)?,
         Kind::Unknown => format!("unknown format ({} bytes)", bytes.len()),
     };
     println!("{path}: {name}");
@@ -368,23 +373,15 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
 }
 
 fn describe_mix(bytes: &[u8]) -> Result<String, String> {
-    let tmp = std::env::temp_dir().join(format!("cncassets-inspect-{}.mix", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("temp file: {e}"))?;
-    let out = match mix::MixArchive::open(&tmp) {
-        Ok(a) => format!(
+    match mix::MixArchive::from_data(bytes.to_vec()) {
+        Ok(a) => Ok(format!(
             "MIX archive ({} entries, {} bytes, digest={})",
             a.entries().len(),
             bytes.len(),
             a.has_digest()
-        ),
-        Err(mix::MixError::Encrypted) => format!(
-            "MIX archive (encrypted index; {} bytes)",
-            bytes.len()
-        ),
-        Err(e) => return Err(format!("not a readable MIX: {e}")),
-    };
-    let _ = std::fs::remove_file(&tmp);
-    Ok(out)
+        )),
+        Err(e) => Err(format!("MIX: {e:?}")),
+    }
 }
 
 fn describe_shp(bytes: &[u8]) -> Result<String, String> {
@@ -426,6 +423,23 @@ fn describe_aud(bytes: &[u8]) -> Result<String, String> {
         audio.sample_rate,
         audio.channels,
         audio.samples.len() / audio.channels.max(1) as usize
+    ))
+}
+
+fn describe_tileset(bytes: &[u8]) -> Result<String, String> {
+    let ts = cnc_tileset::decode(bytes).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{} tileset ({}x{} icons, {} cells, {} images{})",
+        if ts.red_alert { "Red Alert" } else { "C&C TD" },
+        ts.width,
+        ts.height,
+        ts.count,
+        ts.images.len(),
+        if ts.red_alert {
+            format!(", map {}x{}", ts.map_width, ts.map_height)
+        } else {
+            String::new()
+        }
     ))
 }
 

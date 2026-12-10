@@ -461,4 +461,35 @@ mod tests {
         assert!(matches!(decode(&shp[..13]), Err(ShpError::Truncated)));
         assert!(matches!(decode(&shp[..20]), Err(ShpError::Truncated)));
     }
+
+    /// Remastered LORES1/HIRES1 SHPs carry the usual `frames + 2` table but
+    /// trailing sentinels may be zero (offset 0, format 0), unlike files the
+    /// game writes for TD/RA. Decoding must ignore sentinels and accept it.
+    fn remastered_style_shp() -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&1u16.to_le_bytes()); // frames
+        b.extend_from_slice(&0u16.to_le_bytes()); // x
+        b.extend_from_slice(&0u16.to_le_bytes()); // y
+        b.extend_from_slice(&2u16.to_le_bytes()); // width
+        b.extend_from_slice(&2u16.to_le_bytes()); // height
+        b.extend_from_slice(&0u16.to_le_bytes()); // delta size
+        b.extend_from_slice(&0u16.to_le_bytes()); // flags
+        let data_off = 14 + 3 * 8; // table_end
+        b.extend_from_slice(&((0x80u32 << 24) | data_off as u32).to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&3u32.to_le_bytes()); // sentinel: format 0, offset 3
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&[0x84, 1, 2, 3, 4, 0x80]); // LCW: 4 literals + end
+        b
+    }
+
+    #[test]
+    fn remastered_lores_hires_sentinel_table_decodes() {
+        let shape = decode(&remastered_style_shp()).unwrap();
+        assert_eq!((shape.width, shape.height), (2, 2));
+        assert_eq!(shape.frame_count(), 1);
+        assert_eq!(shape.frames[0].indices, vec![1, 2, 3, 4]);
+    }
 }

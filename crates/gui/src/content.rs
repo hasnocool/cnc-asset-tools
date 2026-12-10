@@ -521,6 +521,66 @@ mod tests {
     }
 
     #[test]
+    fn detect_image_audio_mix_extensions() {
+        assert_eq!(detect_kind(Path::new("a.pcx"), b""), AssetKind::Image);
+        assert_eq!(detect_kind(Path::new("A.TGA"), b""), AssetKind::Image);
+        assert_eq!(detect_kind(Path::new("a.bmp"), b""), AssetKind::Image);
+        assert_eq!(detect_kind(Path::new("a.aud"), b""), AssetKind::Aud);
+        assert_eq!(detect_kind(Path::new("a.MIX"), b""), AssetKind::Mix);
+    }
+
+    #[test]
+    fn vqa_magic_beats_extension() {
+        let vqa = b"FORM\x00\x00\x00\x00WVQA";
+        // Magic sniff wins even when the extension claims another image type.
+        assert_eq!(detect_kind(Path::new("a.pcx"), vqa), AssetKind::Vqa);
+        assert_eq!(detect_kind(Path::new("a.shp"), vqa), AssetKind::Vqa);
+        // FORM container that is not WVQA is not classified as VQA.
+        assert_eq!(
+            detect_kind(Path::new("a.dat"), b"FORM\x00\x00\x00\x00ILBM"),
+            AssetKind::Unknown
+        );
+        // Truncated FORM header (too short for the form-type check).
+        assert_eq!(detect_kind(Path::new("a.dat"), b"FORM\x00\x00"), AssetKind::Unknown);
+    }
+
+    #[test]
+    fn wsa_heuristic_rejects_bogus_headers() {
+        // Too short for the 14-byte header + a 2-entry table.
+        assert!(!looks_like_wsa(&[0u8; 10]));
+        // Zero frame count / zero dimensions rejected.
+        let mut wsa = vec![0u8; 14 + 3 * 4];
+        wsa[6..8].copy_from_slice(&4u16.to_le_bytes());
+        wsa[8..10].copy_from_slice(&4u16.to_le_bytes());
+        assert!(!looks_like_wsa(&wsa)); // frames == 0
+        wsa[0..2].copy_from_slice(&1u16.to_le_bytes());
+        wsa[6..8].copy_from_slice(&0u16.to_le_bytes());
+        assert!(!looks_like_wsa(&wsa)); // width == 0
+        // Table offset that overshoots the file rejected.
+        wsa[6..8].copy_from_slice(&4u16.to_le_bytes());
+        wsa[22..26].copy_from_slice(&9999u32.to_le_bytes());
+        assert!(!looks_like_wsa(&wsa));
+    }
+
+    #[test]
+    fn wsa_heuristic_accepts_palette_trailer() {
+        // Same layout but file ends with a 768-byte palette (flags bit 0 set)
+        // and last offset points 768 bytes before EOF.
+        let mut wsa = vec![0u8; 14 + 3 * 4 + 768];
+        wsa[0..2].copy_from_slice(&1u16.to_le_bytes());
+        wsa[6..8].copy_from_slice(&4u16.to_le_bytes());
+        wsa[8..10].copy_from_slice(&4u16.to_le_bytes());
+        wsa[12..14].copy_from_slice(&1u16.to_le_bytes()); // palette flag
+        let end = ((wsa.len() - 768) as u32).to_le_bytes();
+        wsa[22..26].copy_from_slice(&end);
+        assert!(looks_like_wsa(&wsa));
+        assert_eq!(detect_kind(Path::new("a.dat"), &wsa), AssetKind::Wsa);
+        // Same file without the palette flag set is rejected (offset != len).
+        wsa[12..14].copy_from_slice(&0u16.to_le_bytes());
+        assert!(!looks_like_wsa(&wsa));
+    }
+
+    #[test]
     fn scan_directory_lists_known_assets() {
         let dir = std::env::temp_dir().join(format!("cncviewer-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

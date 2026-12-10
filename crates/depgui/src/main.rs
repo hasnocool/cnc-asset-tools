@@ -84,6 +84,7 @@ fn arg_path() -> Option<String> {
             || a == "--preview-frame"
             || a == "--select"
             || a == "--log"
+            || a == "--audio-position"
         {
             args.next();
             continue;
@@ -650,14 +651,16 @@ impl View {
             .iter()
             .find(|&&i| self.graph.nodes[i].label.to_ascii_lowercase().contains(&q))
         {
-            self.selected = Some(hit);
-            if !self.visible.contains(&hit) {
-                self.focus = true;
-                self.rebuild_view();
+            self.focus = true;
+            if self.groups.iter().any(|g| g.node == hit) {
+                self.toggle_group(hit);
             }
+            self.set_selection(Some(hit));
+            self.rebuild_view();
             let (x, y) = self.screen_pos(hit);
             self.pan.0 -= x - 400.0;
             self.pan.1 -= y - 300.0;
+            self.log.info(format!("search hit: {}", self.graph.nodes[hit].label));
         }
     }
 }
@@ -929,6 +932,13 @@ fn export_preview(v: &mut View) {
     };
 }
 
+fn fmt_clock(d: std::time::Duration) -> String {
+    let secs = d.as_secs_f64();
+    let m = (secs / 60.0) as u64;
+    let s = secs - (m as f64) * 60.0;
+    format!("{m}:{s:04.1}")
+}
+
 fn draw_preview(canvas: &mut Canvas, v: &View) {
     let Some(p) = &v.preview else { return };
     let pw = v.preview_panel_width();
@@ -961,11 +971,12 @@ fn draw_preview(canvas: &mut Canvas, v: &View) {
             let (dw, dh, ox, oy) = fit_into(img.width as usize, img.height as usize, aw - 4, ah - 4);
             canvas.blit_image(&img.rgba, img.width as usize, img.height as usize, ax + 2 + ox, ay + 2 + oy, dw, dh);
         }
-        Media::Anim { width, height, frames, frame, fps, playing, .. } => {
+        Media::Anim { width, height, frames, frame, fps, playing, audio, .. } => {
             if !frames.is_empty() {
+                let reserve = if audio.is_some() { 44 } else { 22 };
                 let pal = p.palette_for(*frame).unwrap_or_else(grayscale_pal);
                 let img = cnc_imaging::Image::from_indices(*width, *height, &frames[*frame % frames.len()], &pal, None);
-                let (dw, dh, ox, oy) = fit_into(*width as usize, *height as usize, aw - 4, ah - 22);
+                let (dw, dh, ox, oy) = fit_into(*width as usize, *height as usize, aw - 4, ah - reserve);
                 canvas.blit_image(&img.rgba, img.width as usize, img.height as usize, ax + 2 + ox, ay + 2 + oy, dw, dh);
                 let line = format!(
                     "frame {}/{}  {:.1} fps  {}",
@@ -975,18 +986,38 @@ fn draw_preview(canvas: &mut Canvas, v: &View) {
                     if *playing { "playing (p pause)" } else { "paused (p play)" }
                 );
                 canvas.text(ax + 2, ay + ah - 18, &line, 0x00_CC_CC_DD);
+                if let Some(track) = audio {
+                    let (pos, dur) = (track.position(Instant::now()), track.duration());
+                    let frac = if dur.is_zero() { 0.0 } else { (pos.as_secs_f64() / dur.as_secs_f64()).clamp(0.0, 1.0) };
+                    let bar_y = ay + ah - 30;
+                    canvas.rect(ax + 2, bar_y, aw - 4, 2, 0x00_33_33_46);
+                    canvas.rect(ax + 2, bar_y, ((aw - 4) as f64 * frac) as i64, 2, 0x00_FF_E0_6C);
+                    let tline = format!("audio {} / {}", fmt_clock(pos), fmt_clock(dur));
+                    canvas.text(ax + 2, ay + ah - 42, &tline, 0x00_99_CC_BB);
+                }
             }
         }
         Media::Audio(track) => {
-            canvas.waveform(&track.samples, ax + 4, ay + 8, aw - 8, ah - 30, 0x00_66_DD_88);
-            let dur = track.samples.len() as f64
-                / (track.sample_rate as f64 * track.channels.max(1) as f64);
+            let wave_y = ay + 8;
+            let wave_h = (ah - 34).max(10);
+            canvas.waveform(&track.samples, ax + 4, wave_y, aw - 8, wave_h, 0x00_66_DD_88);
+            let now = Instant::now();
+            let pos = track.position(now);
+            let dur = track.duration();
+            let frac = if dur.is_zero() {
+                0.0
+            } else {
+                (pos.as_secs_f64() / dur.as_secs_f64()).clamp(0.0, 1.0)
+            };
+            let px = ax + 4 + ((aw - 8) as f64 * frac) as i64;
+            canvas.rect(px, wave_y, 2, wave_h, 0x00_FF_E0_6C);
             let line = format!(
-                "{} Hz  {} ch  {:.2}s  {}",
+                "{} / {}  {}  {} Hz  {} ch",
+                fmt_clock(pos),
+                fmt_clock(dur),
+                if track.playing { "playing (p pause)" } else { "paused (p play)" },
                 track.sample_rate,
-                track.channels,
-                dur,
-                if track.playing { "playing (p pause)" } else { "paused (p play)" }
+                track.channels
             );
             canvas.text(ax + 4, ay + ah - 16, &line, 0x00_CC_DD_CC);
         }
@@ -1140,6 +1171,7 @@ struct App {
     debug: bool,
     logfile: Option<String>,
     show_logs: bool,
+    last_audio_log: Option<Instant>,
 }
 
 impl App {
@@ -1255,7 +1287,15 @@ impl App {
                         'p' | 'P' => {
                             if let Some(pr) = &mut v.preview {
                                 pr.toggle_play();
-                                v.log.info("playback toggled");
+                                if let Some((pos, dur)) = pr.audio_progress(Instant::now()) {
+                                    v.log.info(format!(
+                                        "playback: {} / {}",
+                                        fmt_clock(pos),
+                                        fmt_clock(dur)
+                                    ));
+                                } else {
+                                    v.log.info("playback toggled");
+                                }
                             }
                         }
                         'x' | 'X' => {
@@ -1294,13 +1334,35 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let mut redraw = false;
+        let mut audio_line: Option<String> = None;
         if let Some(v) = self.view.as_mut() {
             if let Some(p) = v.preview.as_mut() {
                 redraw |= p.tick(now);
+                if redraw {
+                    if let Some((pos, dur)) = p.audio_progress(now) {
+                        audio_line = Some(format!(
+                            "playhead: {} / {}",
+                            fmt_clock(pos),
+                            fmt_clock(dur)
+                        ));
+                    }
+                }
                 match p.next_tick() {
                     Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
                     None => event_loop.set_control_flow(ControlFlow::Wait),
                 }
+            }
+        }
+        if let Some(line) = audio_line {
+            let due = self
+                .last_audio_log
+                .map(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(500))
+                .unwrap_or(true);
+            if due {
+                if let Some(v) = self.view.as_mut() {
+                    v.log.debug(line);
+                }
+                self.last_audio_log = Some(now);
             }
         }
         if redraw {
@@ -1528,6 +1590,11 @@ fn run_audit(path: &str, debug: bool, logfile: Option<String>) {
             let total = v.graph.nodes.len();
             let mut decoded = 0usize;
             let mut failed = 0usize;
+            let mut ini_skipped = 0usize;
+            let mut archives_skipped = 0usize;
+            let mut duplicate_skipped = 0usize;
+            let mut seen_assets: std::collections::HashSet<(String, usize)> =
+                std::collections::HashSet::new();
             let mut by: std::collections::BTreeMap<String, usize> =
                 std::collections::BTreeMap::new();
             let mut reasons: std::collections::BTreeMap<String, usize> =
@@ -1538,14 +1605,29 @@ fn run_audit(path: &str, debug: bool, logfile: Option<String>) {
                     continue;
                 }
                 let kind = v.graph.nodes[idx].kind;
-                if matches!(
-                    kind,
-                    NodeKind::Archive | NodeKind::Video | NodeKind::IniKey | NodeKind::IniSection
-                ) {
+                if matches!(kind, NodeKind::IniKey | NodeKind::IniSection) {
+                    ini_skipped += 1;
+                    continue;
+                }
+                if kind == NodeKind::Archive {
+                    archives_skipped += 1;
                     continue;
                 }
                 let label = v.graph.nodes[idx].label.clone();
+                let size = v.graph.nodes[idx]
+                    .detail
+                    .rsplit_once("size=")
+                    .and_then(|(_, s)| s.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if !seen_assets.insert((label.clone(), size)) {
+                    duplicate_skipped += 1;
+                    continue;
+                }
                 let p = Preview::load_with(&v.graph, idx, false);
+                let label_dbg = format!("{:?} {}", kind, label);
+                for d in &p.diagnostics {
+                    v.log.log(d.level, format!("{label_dbg}: {}", d.msg));
+                }
                 match &p.media {
                     Media::Error(e) => {
                         failed += 1;
@@ -1567,6 +1649,7 @@ fn run_audit(path: &str, debug: bool, logfile: Option<String>) {
                     }
                     _ => {
                         decoded += 1;
+                        v.log.info(format!("decoded {label_dbg}: {}", p.summary()));
                         let key = p
                             .summary()
                             .split([' ', ':'])
@@ -1578,10 +1661,13 @@ fn run_audit(path: &str, debug: bool, logfile: Option<String>) {
                 }
             }
             println!(
-                "audit: {} checked, decoded {}, failed {} (Video/Ini nodes skipped)",
+                "audit: {} unique assets, decoded {}, failed {} (duplicates={}, IniKey/IniSection={}, archives={})",
                 decoded + failed,
                 decoded,
-                failed
+                failed,
+                duplicate_skipped,
+                ini_skipped,
+                archives_skipped
             );
             for (k, n) in &by {
                 println!("  decoded {k}: {n}");
@@ -1616,6 +1702,7 @@ fn main() {
     let mut logs = false;
     let mut audit = false;
     let mut logfile: Option<String> = None;
+    let mut audio_position: Option<f64> = None;
     let mut path: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1666,6 +1753,11 @@ fn main() {
         }
         if args[i] == "--log" {
             logfile = args.get(i + 1).cloned();
+            i += 2;
+            continue;
+        }
+        if args[i] == "--audio-position" {
+            audio_position = args.get(i + 1).and_then(|s| s.parse().ok());
             i += 2;
             continue;
         }
@@ -1736,6 +1828,13 @@ fn main() {
                                 }
                             }
                             v.preview = Some(p);
+                            if let Some(secs) = audio_position {
+                                if let Some(Preview { media: Media::Audio(track), .. }) = &mut v.preview {
+                                    track.offset = std::time::Duration::from_secs_f64(secs.max(0.0));
+                                    track.started_at = None;
+                                    track.playing = false;
+                                }
+                            }
                             v.log_preview_state();
                         }
                         None => eprintln!("no node labeled {label:?}"),
@@ -1762,6 +1861,7 @@ fn main() {
         debug,
         logfile,
         show_logs: logs,
+        last_audio_log: None,
     };
     event_loop.run_app(&mut app).expect("run app");
 }
@@ -1778,6 +1878,37 @@ mod tests {
         g.add_edge(a, b, EdgeKind::Contains, "");
         g.add_edge(b, c, EdgeKind::Palette, "");
         View::new(g)
+    }
+
+    #[test]
+    fn nested_detail_chain_loads_inner_entry() {
+        let dir = std::env::temp_dir().join(format!("cncdepview-nested-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner_path = dir.join("INNER.MIX");
+        let outer_path = dir.join("OUTER.MIX");
+        cnc_mix::create(
+            &inner_path,
+            &[("A.TXT".to_string(), b"abc".to_vec())],
+        )
+        .unwrap();
+        let inner_bytes = std::fs::read(&inner_path).unwrap();
+        cnc_mix::create(
+            &outer_path,
+            &[("INNER.MIX".to_string(), inner_bytes)],
+        )
+        .unwrap();
+
+        let mut g = Graph::default();
+        let chain = format!(
+            "{}:{}!{} offset=0 size=3",
+            outer_path.display(),
+            cnc_mix::crc_name("INNER.MIX"),
+            cnc_mix::crc_name("A.TXT")
+        );
+        let node = g.add_node("A.TXT".to_string(), NodeKind::Entry, chain);
+        let bytes = preview::load_bytes(&g, node.0 as usize).unwrap();
+        assert_eq!(bytes, b"abc");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1898,5 +2029,80 @@ mod layout_tests {
         assert!(v.toggle_group(group));
         v.rebuild_view();
         assert!(v.visible.len() > 2);
+    }
+
+    #[test]
+    fn audio_position_tracks_offset_and_elapsed() {
+        let mut track = AudioTrack::new_with(vec![0i16; 44_100], 22_050, 1, false);
+        assert!((track.duration().as_secs_f64() - 2.0).abs() < 1e-6);
+        let now = Instant::now();
+        track.offset = std::time::Duration::from_millis(500);
+        track.started_at = Some(now - std::time::Duration::from_millis(700));
+        let pos = track.position(now);
+        assert!((pos.as_secs_f64() - 1.2).abs() < 1e-3);
+        track.offset = std::time::Duration::from_secs(5);
+        track.started_at = None;
+        assert!((track.position(now).as_secs_f64() - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn audio_tick_stops_at_end_and_stops_scheduling() {
+        let track = AudioTrack::new_with(vec![0i16; 100], 1000, 1, false);
+        let mut p = Preview {
+            title: "AUD".into(),
+            kind: NodeKind::Audio,
+            meta: Vec::new(),
+            media: Media::Audio(track),
+            diagnostics: Vec::new(),
+        };
+        if let Media::Audio(track) = &mut p.media {
+            track.playing = true;
+            track.offset = std::time::Duration::ZERO;
+            track.started_at = Some(Instant::now() - std::time::Duration::from_secs(1));
+        }
+        assert!(p.tick(Instant::now()));
+        let (pos, dur) = p.audio_progress(Instant::now()).unwrap();
+        assert_eq!(pos, dur);
+        assert!(p.next_tick().is_none());
+    }
+
+    fn playhead_column(c: &Canvas) -> i64 {
+        let color = 0x00_FF_E0_6C;
+        let mut best = (0i64, 0usize);
+        for x in 0..c.w {
+            let count = (0..c.h).filter(|&y| c.buf[y * c.w + x] == color).count();
+            if count > best.1 {
+                best = (x as i64, count);
+            }
+        }
+        best.0
+    }
+
+    #[test]
+    fn playhead_advances_with_playback_time() {
+        let mut v = View::new(Graph::default());
+        v.viewport = (1000.0, 700.0);
+        let mut track = AudioTrack::new_with(vec![0i16; 44_100], 22_050, 1, false);
+        track.playing = true;
+        track.started_at = Some(Instant::now() - std::time::Duration::from_millis(200));
+        v.preview = Some(Preview {
+            title: "AUD".into(),
+            kind: NodeKind::Audio,
+            meta: Vec::new(),
+            media: Media::Audio(track),
+            diagnostics: Vec::new(),
+        });
+        let mut c1 = Canvas::new(1000, 700);
+        draw_view(&mut c1, &v);
+        let x1 = playhead_column(&c1);
+        if let Some(Preview { media: Media::Audio(t), .. }) = &mut v.preview {
+            t.started_at = Some(Instant::now() - std::time::Duration::from_millis(1200));
+        }
+        let mut c2 = Canvas::new(1000, 700);
+        draw_view(&mut c2, &v);
+        let x2 = playhead_column(&c2);
+        assert!(x2 > x1 + 2, "playhead should move right: {x1} -> {x2}");
+        assert!(v.preview.as_mut().unwrap().tick(Instant::now()));
+        assert!(v.preview.as_ref().unwrap().next_tick().is_some());
     }
 }

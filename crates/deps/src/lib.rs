@@ -351,24 +351,32 @@ pub fn detect_kind(name: &str, bytes: &[u8]) -> NodeKind {
         // Classic MIX: count > 0 and declared total size equals the byte
         // length exactly (cnc_mix::create writes total = file size), so
         // text/data almost never collides. Newer MIX: leading 0, count>0.
-        let need = 6u32.saturating_add(12 * first as u32);
-        // Full file: declared total equals length. Header-only probe: the
-        // slice is just the 6-byte header and declares exactly the index
-        // size. Anything else (e.g. INI text) is rejected.
+        let index_end = 6usize.saturating_add(12 * first as usize);
         let classic = first > 0
-            && ((total as usize == bytes.len() && total >= need)
-                || (bytes.len() <= need as usize && total == need));
-        // Newer header: 0,0 then u16 flags, u16 count, u32 total size.
+            && index_end <= bytes.len()
+            && total as usize == bytes.len() - index_end;
+        // Newer header: 0,0 then u16 flags, u16 count, u32 data size.
         let newer = first == 0 && bytes.len() >= 10 && {
             let flags = u16::from_le_bytes([bytes[2], bytes[3]]);
-            let count = u16::from_le_bytes([bytes[4], bytes[5]]) as u32;
-            let size = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
+            let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+            let size = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
+            let index_end = 10usize.saturating_add(12 * count);
+            let digest = if flags & 0x0001 != 0 { 20 } else { 0 };
             flags & 0x0004 == 0
                 && count > 0
-                && size as usize == bytes.len()
-                && size >= 10 + 12 * count + if flags & 0x0001 != 0 { 20 } else { 0 }
+                && index_end <= bytes.len()
+                && size == bytes.len() - index_end - digest
         };
-        if classic || newer {
+        // Encrypted newer archive: only the 4-byte plain probe is readable;
+        // the rest (key, count/size, index) is ciphertext, so presence of the
+        // encrypted flag is the only signature available to a scanner.
+        let encrypted = first == 0
+            && bytes.len() >= 4
+            && {
+                let flags = u16::from_le_bytes([bytes[2], bytes[3]]);
+                flags & 0x0002 != 0 && flags & !0x0003 == 0
+            };
+        if classic || newer || encrypted {
             return NodeKind::Archive;
         }
     }
@@ -452,6 +460,10 @@ pub fn detect_kind(name: &str, bytes: &[u8]) -> NodeKind {
                 return NodeKind::Shape;
             }
         }
+    }
+    // C&C / Red Alert 24x24 terrain tileset (icon map + indexed images).
+    if cnc_tileset::sniff(bytes) {
+        return NodeKind::Image;
     }
     // Raw Westwood palette: exactly 256 RGB triplets, no header.
     if bytes.len() == 768 {
@@ -764,8 +776,45 @@ mod tests {
         }
         assert_eq!(detect_kind("", &wsa), NodeKind::Video);
         assert_eq!(detect_kind("", b"random"), NodeKind::Entry);
-        // Classic MIX header magic: count>0, total size >= 6.
-        assert_eq!(detect_kind("", &[1, 0, 0x12, 0, 0, 0]), NodeKind::Archive);
+        // Classic MIX: count=1, index 12 bytes, declared data size 4.
+        let mut mix = vec![1u8, 0, 4, 0, 0, 0];
+        mix.extend_from_slice(&[0u8; 12]);
+        mix.extend_from_slice(&[0u8; 4]);
+        assert_eq!(detect_kind("", &mix), NodeKind::Archive);
+        // Encrypted newer archive: 4-byte plain probe only.
+        assert_eq!(
+            detect_kind("", &[0, 0, 2, 0, 0xAA, 0xBB, 0xCC, 0xDD]),
+            NodeKind::Archive
+        );
+    }
+
+    #[test]
+    fn remastered_lores_style_shp_is_shape() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes());
+        let data_off = 14 + 3 * 8;
+        b.extend_from_slice(&((0x80u32 << 24) | data_off as u32).to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&[0u8; 16]);
+        b.extend_from_slice(&[0x84, 1, 2, 3, 4, 0x80]);
+        assert_eq!(detect_kind("", &b), NodeKind::Shape);
+    }
+
+    #[test]
+    fn encrypted_probe_wins_over_media_heuristics() {
+        let bytes = [
+            0x00, 0x00, 0x02, 0x00, 0x56, 0x20, 0x28, 0xC8, 0x0B, 0x27, 0x35, 0x63, 0x8B, 0x2A,
+            0xF6, 0x24,
+        ];
+        assert_eq!(detect_kind("", &bytes), NodeKind::Archive);
     }
 
     #[test]

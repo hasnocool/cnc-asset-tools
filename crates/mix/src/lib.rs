@@ -119,9 +119,15 @@ impl MixArchive {
             if index_end > data.len() {
                 return Err(MixError::UnknownIndexFormat);
             }
-            let (index, entry_cache) = parse_index(&data[10..index_end])?;
-            // A SHA-1 digest, when present, trails the data section.
+            // A SHA-1 digest, when present, trails the data section; the
+            // header size counts only the data section.
             let has_digest = flags & 0x0001 != 0;
+            let declared_size = u32::from_le_bytes([data[6], data[7], data[8], data[9]]) as usize;
+            let digest_len = if has_digest { 20 } else { 0 };
+            if data.len() != index_end + declared_size + digest_len {
+                return Err(MixError::UnknownIndexFormat);
+            }
+            let (index, entry_cache) = parse_index(&data[10..index_end])?;
             Ok(MixArchive { path, data, index, entry_cache, has_digest, data_start: index_end })
         } else {
             // Classic header: u16 count, u32 total size.
@@ -130,6 +136,10 @@ impl MixArchive {
                 .checked_add(count * 12)
                 .ok_or(MixError::UnknownIndexFormat)?;
             if index_end > data.len() {
+                return Err(MixError::UnknownIndexFormat);
+            }
+            let declared_size = u32::from_le_bytes([data[2], data[3], data[4], data[5]]) as usize;
+            if data.len() != index_end + declared_size {
                 return Err(MixError::UnknownIndexFormat);
             }
             let (index, entry_cache) = parse_index(&data[6..index_end])?;
@@ -145,6 +155,12 @@ impl MixArchive {
     /// Whether the archive carries a SHA-1 digest strip after its index.
     pub fn has_digest(&self) -> bool {
         self.has_digest
+    }
+
+    /// Parse an archive held in memory (nested MIX entries, fallback
+    /// detection), avoiding temp files entirely.
+    pub fn from_data(data: Vec<u8>) -> Result<Self, MixError> {
+        Self::from_bytes(data, PathBuf::from("<memory>"))
     }
 
     /// The archive's index, in the order the header lists it (sorted by id,
@@ -255,6 +271,13 @@ fn decrypt_newer(data: Vec<u8>, path: PathBuf, flags: u16) -> Result<MixArchive,
     if stream.len() < enc_key_len {
         return Err(MixError::NotAMix);
     }
+    // BlowStraw's partial-block path copies overlapping ranges (UB), and the
+    // very first 8-byte block read below triggers it when fewer than 8 cipher
+    // bytes follow the wrapped key. Reject that tail before any read.
+    let available = stream.len() - enc_key_len;
+    if available < 8 {
+        return Err(MixError::UnknownIndexFormat);
+    }
     let mut session_key = key.decrypt(&stream[..enc_key_len]);
     if session_key.len() < BLOWFISH_KEY_BYTES {
         return Err(MixError::Encrypted);
@@ -271,13 +294,36 @@ fn decrypt_newer(data: Vec<u8>, path: PathBuf, flags: u16) -> Result<MixArchive,
         return Err(MixError::UnknownIndexFormat);
     }
     let count = u16::from_le_bytes([fh[0], fh[1]]) as usize;
+    let declared_size = u32::from_le_bytes([fh[2], fh[3], fh[4], fh[5]]) as usize;
+    if count == 0 {
+        return Err(MixError::UnknownIndexFormat);
+    }
+    // The cipher stream must contain whole 8-byte blocks for the header plus
+    // index before the plaintext data section; reading a partial trailing
+    // block would hit an overlapping copy in the transpiled BlowStraw.
+    let need_plain = 6usize
+        .checked_add(count.checked_mul(12).ok_or(MixError::UnknownIndexFormat)?)
+        .ok_or(MixError::UnknownIndexFormat)?;
+    let need_cipher = need_plain
+        .checked_add(7)
+        .ok_or(MixError::UnknownIndexFormat)?
+        / 8
+        * 8;
+    if need_cipher > available {
+        return Err(MixError::UnknownIndexFormat);
+    }
     let mut idx = vec![0u8; count * 12];
     if bf.get(&mut idx) < idx.len() as i32 {
         return Err(MixError::UnknownIndexFormat);
     }
     let (index, entry_cache) = parse_index(&idx)?;
-    let data_start = 4 + enc_key_len + 6 + count * 12;
-    if data_start > data.len() {
+    // BlowStraw consumes whole 8-byte blocks, so the crypted key+header+index
+    // region ends at the padded boundary; the game's reader starts the data
+    // section there. `declared_size` is the data-section length (plus a
+    // trailing SHA-1 when flagged).
+    let data_start = 4 + enc_key_len + need_cipher;
+    let digest_len = if flags & 0x0001 != 0 { 20 } else { 0 };
+    if data.len() != data_start + declared_size + digest_len {
         return Err(MixError::UnknownIndexFormat);
     }
     Ok(MixArchive { path, data, index, entry_cache, has_digest: flags & 0x0001 != 0, data_start })
@@ -304,7 +350,7 @@ pub fn create(path: &Path, entries: &[(String, Vec<u8>)]) -> std::io::Result<()>
 
     let mut buf = Vec::with_capacity(total);
     buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&(total as u32).to_le_bytes());
+    buf.extend_from_slice(&(data_size as u32).to_le_bytes());
 
     let mut offset = 0u32;
     for (name, data) in entries {
@@ -413,7 +459,7 @@ mod tests {
         let mut buf = Vec::new();
         let data_size: usize = entries.iter().map(|(_, d)| d.len()).sum();
         buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&((6 + entries.len() * 12 + data_size) as u32).to_le_bytes());
+        buf.extend_from_slice(&(data_size as u32).to_le_bytes());
         let mut offset = 0u32;
         for (name, data) in entries {
             buf.extend_from_slice(&crc_name(name).to_le_bytes());
@@ -478,6 +524,21 @@ mod tests {
 
         // Disk file byte-identical to the in-memory builder.
         assert_eq!(std::fs::read(&path).unwrap(), build(&entries));
+    }
+
+    #[test]
+    fn create_writes_data_section_size() {
+        let entries = vec![("A.TXT".to_string(), vec![1u8, 2, 3])];
+        let path = temp_mix("declared.mix", b"");
+        create(&path, &entries).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let count = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+        let declared = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
+        assert_eq!(count, 1);
+        assert_eq!(declared, 3, "header size is the data-section size");
+        assert_eq!(bytes.len(), 6 + 12 * count + declared);
+        let archive = MixArchive::open(&path).unwrap();
+        assert_eq!(archive.read_by_name("A.TXT"), Some(&[1u8, 2, 3][..]));
     }
 
     #[test]
@@ -574,5 +635,24 @@ mod tests {
             Some(PathBuf::from("/tmp/fake-cnc-install"))
         );
         std::env::remove_var("CNC_STEAM_DATA");
+    }
+
+    #[test]
+    fn truncated_encrypted_cipher_tail_is_an_error() {
+        let modulus = base64_decode(PUBKEY_B64).unwrap();
+        let key = cnc_pkstraw::PKey::from_der(&EXPONENT_DER, &modulus);
+        let plain_block = key.plain_block_size() as usize;
+        let crypt_block = key.crypt_block_size() as usize;
+        let blocks = (BLOWFISH_KEY_BYTES - 1) / plain_block + 1;
+        let enc_key_len = blocks * crypt_block;
+        // 5 cipher bytes after the wrapped key: the first BlowStraw read would
+        // be a partial block and hit the overlapping-copy UB path.
+        let mut data = vec![0u8; 4 + enc_key_len + 5];
+        data[0] = 0;
+        data[1] = 0;
+        data[2] = 2; // encrypted flag
+        data[3] = 0;
+        let result = MixArchive::from_bytes(data, PathBuf::from("tail.mix"));
+        assert!(matches!(result, Err(MixError::UnknownIndexFormat)));
     }
 }

@@ -60,6 +60,10 @@ pub struct AudioTrack {
     pub wav: PathBuf,
     pub player: Option<Child>,
     pub playing: bool,
+    /// Playback position already elapsed before the current player started.
+    pub offset: Duration,
+    /// When the current player process started (None when paused).
+    pub started_at: Option<Instant>,
 }
 
 impl AudioTrack {
@@ -84,23 +88,72 @@ impl AudioTrack {
             None
         };
         let playing = player.is_some();
-        AudioTrack { samples, sample_rate, channels, wav, player, playing }
+        AudioTrack {
+            samples,
+            sample_rate,
+            channels,
+            wav,
+            player,
+            playing,
+            offset: Duration::ZERO,
+            started_at: if playing { Some(Instant::now()) } else { None },
+        }
+    }
+
+    pub fn duration(&self) -> Duration {
+        let hz = (self.sample_rate as f64) * (self.channels.max(1) as f64);
+        if hz <= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(self.samples.len() as f64 / hz)
+        }
+    }
+
+    /// Current playback location, clamped to the track duration.
+    pub fn position(&self, now: Instant) -> Duration {
+        let elapsed = self
+            .started_at
+            .map(|t| now.saturating_duration_since(t))
+            .unwrap_or(Duration::ZERO);
+        (self.offset + elapsed).min(self.duration())
     }
 
     fn stop(&mut self) {
+        self.offset = self.position(Instant::now());
         if let Some(mut p) = self.player.take() {
             let _ = p.kill();
             let _ = p.wait();
         }
+        self.started_at = None;
         self.playing = false;
     }
 
+    /// First interleaved sample index for the stored position, aligned to a
+    /// channel frame so a resume cannot swap stereo channels.
+    fn resume_start_sample(&self) -> usize {
+        let frames = (self.offset.as_secs_f64() * self.sample_rate as f64) as usize;
+        frames
+            .saturating_mul(self.channels.max(1) as usize)
+            .min(self.samples.len())
+    }
+
     fn start(&mut self) {
+        let duration = self.duration();
+        if self.offset >= duration {
+            self.offset = Duration::ZERO;
+        }
         if self.player.is_none() {
-            let audio = cnc_aud::Audio::new(self.sample_rate, self.channels, self.samples.clone());
+            // Resume from the stored position by writing the remaining samples.
+            let start = self.resume_start_sample();
+            let audio = cnc_aud::Audio::new(
+                self.sample_rate,
+                self.channels,
+                self.samples[start..].to_vec(),
+            );
             let _ = std::fs::write(&self.wav, cnc_aud::wav_bytes(&audio));
             self.player = spawn_wav(&self.wav);
         }
+        self.started_at = if self.player.is_some() { Some(Instant::now()) } else { None };
         self.playing = self.player.is_some();
     }
 
@@ -220,12 +273,33 @@ impl Preview {
             }
             return true;
         }
+        if let Media::Audio(track) = &mut self.media {
+            if !track.playing {
+                return false;
+            }
+            if track.position(now) >= track.duration() {
+                track.stop();
+                return true;
+            }
+            return true;
+        }
         false
     }
 
     pub fn next_tick(&self) -> Option<Instant> {
         match &self.media {
             Media::Anim { playing: true, next, .. } => Some(*next),
+            Media::Audio(track) if track.playing => {
+                Some(Instant::now() + Duration::from_millis(50))
+            }
+            _ => None,
+        }
+    }
+
+    /// `(position, duration)` for audio playback, used by the playhead.
+    pub fn audio_progress(&self, now: Instant) -> Option<(Duration, Duration)> {
+        match &self.media {
+            Media::Audio(track) => Some((track.position(now), track.duration())),
             _ => None,
         }
     }
@@ -268,7 +342,8 @@ fn tmp_path(ext: &str) -> PathBuf {
     ))
 }
 
-/// Split a node detail into the archive bytes behind it.
+/// Split a node detail into the archive bytes behind it. Detail format:
+/// `<root MIX path>:<entry id>[!<nested id>...] offset=... size=...`.
 pub fn load_bytes(graph: &Graph, idx: usize) -> Result<Vec<u8>, String> {
     let node = &graph.nodes[idx];
     let detail = node.detail.split(" [").next().unwrap_or("");
@@ -276,46 +351,34 @@ pub fn load_bytes(graph: &Graph, idx: usize) -> Result<Vec<u8>, String> {
         return Err("no source path in node detail".into());
     }
     let head = detail.split_once(" offset=").map(|(h, _)| h).unwrap_or(detail);
-    if let Some((outer, id_hex)) = head.split_once('!') {
-        let outer_bytes = read_simple(outer, node)?;
-        let tmp = tmp_path("mix");
-        std::fs::write(&tmp, &outer_bytes).map_err(|e| format!("temp: {e}"))?;
-        let nested = cnc_mix::MixArchive::open(&tmp).map_err(|e| format!("nested MIX: {e:?}"))?;
-        let _ = std::fs::remove_file(&tmp);
-        let id = u32::from_str_radix(id_hex.trim(), 16)
-            .map_err(|_| format!("bad nested id '{id_hex}'"))?;
-        nested
-            .read(id)
-            .map(|b| b.to_vec())
-            .ok_or_else(|| format!("nested entry {id:08X} missing"))
-    } else if let Some((path, id)) = head.rsplit_once(':') {
-        let id: u32 = id.trim().parse().map_err(|_| format!("bad entry id '{id}'"))?;
-        let archive = cnc_mix::MixArchive::open(Path::new(path.trim()))
-            .map_err(|e| format!("{path}: {e:?}"))?;
-        archive
-            .read(id)
-            .map(|b| b.to_vec())
-            .ok_or_else(|| format!("entry {id:08X} missing from {path}"))
-    } else {
-        std::fs::read(head).map_err(|e| format!("{head}: {e}"))
+    let Some((root, chain)) = head.split_once(':') else {
+        return std::fs::read(head).map_err(|e| format!("{}: {e}", node.detail));
+    };
+    let mut ids = Vec::new();
+    for part in chain.split('!') {
+        let id: u32 = part
+            .trim()
+            .parse()
+            .map_err(|_| format!("bad entry id '{part}'"))?;
+        ids.push(id);
     }
-}
-
-fn read_simple(spec: &str, node: &cnc_deps::Node) -> Result<Vec<u8>, String> {
-    if let Some((path, id)) = spec.rsplit_once(':') {
-        if spec.contains('!') {
-            return Err("nested nested archives unsupported".into());
+    if ids.is_empty() {
+        return Err("empty entry chain".into());
+    }
+    let mut archive = cnc_mix::MixArchive::open(Path::new(root.trim()))
+        .map_err(|e| format!("{root}: {e:?}"))?;
+    for (pos, id) in ids.iter().enumerate() {
+        let bytes = archive
+            .read(*id)
+            .ok_or_else(|| format!("entry {id:08X} missing from {root}"))?
+            .to_vec();
+        if pos + 1 == ids.len() {
+            return Ok(bytes);
         }
-        let id: u32 = id.trim().parse().map_err(|_| format!("bad entry id '{id}'"))?;
-        let archive = cnc_mix::MixArchive::open(Path::new(path.trim()))
-            .map_err(|e| format!("{path}: {e:?}"))?;
-        archive
-            .read(id)
-            .map(|b| b.to_vec())
-            .ok_or_else(|| format!("entry {id:08X} missing from {path}"))
-    } else {
-        std::fs::read(spec).map_err(|e| format!("{}: {e}", node.detail))
+        archive = cnc_mix::MixArchive::from_data(bytes)
+            .map_err(|e| format!("nested MIX {:08X}: {e:?}", *id))?;
     }
+    Err("nested chain read failed".into())
 }
 
 fn best_palette(graph: &Graph, idx: usize) -> Option<[u8; 768]> {
@@ -474,12 +537,42 @@ fn audio_media(audio: cnc_aud::Audio, autoplay: bool, meta: &mut Vec<String>, di
     Media::Audio(track)
 }
 
+/// Strictly validate a plain MIX header so random blobs never enter the
+/// decrypt/parse path from the generic fallback.
+fn looks_like_plain_mix(bytes: &[u8]) -> bool {
+    if bytes.len() < 6 {
+        return false;
+    }
+    let first = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+    if first != 0 {
+        let total = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
+        let Some(index_bytes) = first.checked_mul(12) else {
+            return false;
+        };
+        return 6usize
+            .checked_add(index_bytes)
+            .is_some_and(|end| end <= bytes.len() && bytes.len() - end == total);
+    }
+    if bytes.len() < 10 {
+        return false;
+    }
+    let flags = u16::from_le_bytes([bytes[2], bytes[3]]);
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    let total = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
+    if flags & 0x0002 != 0 || flags & !0x0003 != 0 || count == 0 {
+        return false;
+    }
+    let Some(index_bytes) = count.checked_mul(12) else {
+        return false;
+    };
+    let digest = if flags & 0x0001 != 0 { 20 } else { 0 };
+    10usize
+        .checked_add(index_bytes)
+        .is_some_and(|end| end <= bytes.len() && bytes.len() - end - digest == total)
+}
+
 fn archive_media(bytes: &[u8], meta: &mut Vec<String>, diags: &mut Vec<Diag>) -> Result<Media, String> {
-    let tmp = tmp_path("mix");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("temp: {e}"))?;
-    let res = cnc_mix::MixArchive::open(&tmp);
-    let _ = std::fs::remove_file(&tmp);
-    match res {
+    match cnc_mix::MixArchive::from_data(bytes.to_vec()) {
         Ok(a) => {
             meta.push(format!("archive entries: {}", a.entries().len()));
             diag(diags, Level::Debug, format!("MIX parsed: {} entries", a.entries().len()));
@@ -679,6 +772,47 @@ fn fnt_media(bytes: &[u8], meta: &mut Vec<String>) -> Option<Media> {
     Some(Media::Image(fnt_preview_image(height, max_width, &glyphs)))
 }
 
+fn tileset_media(
+    bytes: &[u8],
+    graph: &Graph,
+    idx: usize,
+    meta: &mut Vec<String>,
+    diags: &mut Vec<Diag>,
+) -> Option<Media> {
+    let ts = match cnc_tileset::decode(bytes) {
+        Ok(ts) => ts,
+        Err(e) => {
+            diag(diags, Level::Debug, format!("tileset: {e}"));
+            return None;
+        }
+    };
+    diag(diags, Level::Debug, "tileset: ok");
+    meta.push(format!(
+        "tileset: {}x{} icons, {} cells, {} images{}",
+        ts.width,
+        ts.height,
+        ts.count,
+        ts.images.len(),
+        if ts.red_alert {
+            format!(", map {}x{}", ts.map_width, ts.map_height)
+        } else {
+            ", TD atlas".to_string()
+        }
+    ));
+    let pal = best_palette(graph, idx).unwrap_or_else(|| {
+        let mut p = [0u8; 768];
+        for i in 0..256 {
+            p[i * 3] = i as u8;
+            p[i * 3 + 1] = i as u8;
+            p[i * 3 + 2] = i as u8;
+        }
+        p
+    });
+    let img = ts.render(&pal)?;
+    meta.push(format!("size: {}x{}", img.width, img.height));
+    Some(Media::Image(img))
+}
+
 fn text_prefix(bytes: &[u8]) -> Option<String> {
     let mut out = String::new();
     for &b in bytes.iter().take(120) {
@@ -729,6 +863,10 @@ fn fallback_media(
         }
         Err(e) => diag(diags, Level::Debug, format!("fallback image: {e:?}")),
     }
+    if let Some(m) = tileset_media(bytes, graph, idx, meta, diags) {
+        meta.push("decoded as: tileset (sniffed)".into());
+        return Ok(m);
+    }
     if bytes.len() >= 12 && &bytes[0..4] == b"FORM" && &bytes[8..12] == b"WVQA"
         || bytes.starts_with(b"VQHD")
     {
@@ -770,12 +908,16 @@ fn fallback_media(
         meta.push("decoded as: palette (sniffed)".into());
         return palette_media(bytes);
     }
-    match archive_media(bytes, meta, diags) {
-        Ok(m) => {
-            meta.push("decoded as: MIX (sniffed)".into());
-            return Ok(m);
+    if looks_like_plain_mix(bytes) {
+        match archive_media(bytes, meta, diags) {
+            Ok(m) => {
+                meta.push("decoded as: MIX (sniffed)".into());
+                return Ok(m);
+            }
+            Err(e) => diag(diags, Level::Debug, format!("fallback MIX: {e}")),
         }
-        Err(e) => diag(diags, Level::Debug, format!("fallback MIX: {e}")),
+    } else {
+        diag(diags, Level::Debug, "fallback MIX: header not plausible");
     }
     Err("no decoder matched the bytes".into())
 }
@@ -850,6 +992,8 @@ fn decode(
                 diag(diags, Level::Debug, format!("image: {e:?}"));
                 if let Some(m) = fnt_media(&bytes, meta) {
                     diag(diags, Level::Debug, "font: ok");
+                    Ok(m)
+                } else if let Some(m) = tileset_media(&bytes, graph, idx, meta, diags) {
                     Ok(m)
                 } else {
                     Err(format!("image: {e:?}"))
