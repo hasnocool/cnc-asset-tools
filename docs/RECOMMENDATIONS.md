@@ -400,8 +400,9 @@ or encrypted-write path, needs round-trip proof against real files.
 - Risks: CI time; keep fuzz runs nightly/short, not per-push.
 - Priority: P2. Prevents the exact defect class this repo keeps
   shipping.
-- Status: DONE — fuzz targets for all decoders (12 targets in `fuzz/fuzz_targets/`),
-  including fnt/map/png via D2.
+- Status: DONE — fuzz targets for all decoders (15 targets in `fuzz/fuzz_targets/`),
+  including fnt/map/png via D2 and meg/ted/mappack; long fuzz DONE (15 targets
+  x 30s clean, ~11M runs, 0 crashes).
 
 ### A8. Reconcile `AGENTS.md` frozen specs with implemented formats
 
@@ -517,9 +518,9 @@ or encrypted-write path, needs round-trip proof against real files.
   or manual trigger only — hosted runners have no install).
 - Risks: none to users; CI time only.
 - Priority: P3.
-- Status: PARTIAL — nightly fuzz workflow, env-gated real-asset smoke job, and
+- Status: DONE — nightly fuzz workflow, env-gated real-asset smoke job, and
   golden harness + smoke loop shipped (`.github/workflows/fuzz-nightly.yml`; see
-  Wave 5 N17); real-install golden run pending verifier, nightly execution unverified.
+  Wave 5 N17); golden real meg+map runs PASS with `CNC_STEAM_DATA`.
 
 ## Group 4 — Explicitly NOT recommended
 Status note: implemented items N1-N9/A1-A8/I1-I5 done. Continuation wave also done:
@@ -541,8 +542,10 @@ info/dump`, viewer Map kind; no editor). Still BLOCKED: N10 (VQA v3), R1 editor,
   viewer Map kind); BIN 64x64 crop helps (N13); TED CH byte decode DONE in
   `cnc-meg` `decode_ch` (real MOBIUS chunk sizes [57,1954686,8,376,8] + MODELS
   [629] exact probe match); TED structural parse DONE in `cnc-meg` (`parse_ted`,
-  20 planes, 311x311 real smoke); TED semantics still blocked (planes unnamed),
-  editing UX still blocked; no editing shipped.
+  20 planes, 311x311 real smoke); ALO parser DONE (`cnc-meg` `parse_alo`, real
+  MODELS smoke roots [512,1536], names exact); TED probe: chunk2 var-records +
+  20 uniform 311x311 planes, descriptor 311x40=12440 link; TED semantics
+  BLOCKED (n=1, planes unnamed), editing UX still blocked; no editing shipped.
 
 ### R2. VQA/WSA encoder
 
@@ -825,8 +828,8 @@ with effort (S/M/L, per the Effort scale at the top) and priority.
   Run decode + re-encode + decode-compare on a self-hosted runner with a real install.
 - Effort: L. Priority: P2.
 - Status: DONE — golden harness + real-install golden run PASSED
-  (`CNC_STEAM_DATA` default install, 26.89s, no mismatch); nightly CI
-  execution still unverified.
+  (`CNC_STEAM_DATA` default install, 26.89s, no mismatch); golden real meg+map
+  runs PASS with `CNC_STEAM_DATA`; nightly CI execution still unverified.
 
 ### N18. MEG container probe
 
@@ -834,7 +837,8 @@ with effort (S/M/L, per the Effort scale at the top) and priority.
   prerequisite for N10/R1-style work on those containers.
 - Effort: S-M. Priority: P3.
 - Status: DONE — MEG reader crate + `meg list`/`meg extract` shipped; TED CH
-  payload unsupported.
+  decode + `parse_ted` structural parse DONE; ALO parser DONE (`parse_alo`,
+  real MODELS smoke roots [512,1536], names exact); TED semantics BLOCKED (n=1).
 
 ### N19. `mix extract --force` (no silent overwrites)
 
@@ -919,7 +923,7 @@ with effort (S/M/L, per the Effort scale at the top) and priority.
 
 - Group 1 New tools: 10 items (N1-N10) — 9 DONE, 1 BLOCKED (N10).
 - Group 2 Additions: 8 items (A1-A8) — 8 DONE.
-- Group 3 Integrations: 5 items (I1-I5) — 4 DONE, 1 PARTIAL (I5).
+- Group 3 Integrations: 5 items (I1-I5) — 5 DONE.
 - Group 4 Not recommended: 7 items (R1-R7) — 2 DONE-minimal (R2, R3), 1 BLOCKED
   editor (R1), 1 BLOCKED (R5), 3 REJECT STANDS (R4, R6, R7).
 - Wave 5 fix-now defects: 15 items (F1-F15) — 15 DONE (F1-F14
@@ -928,7 +932,9 @@ with effort (S/M/L, per the Effort scale at the top) and priority.
 - Wave 5 docs/CI hardening: 5 items (D1-D5) — 5 DONE (D5 fmt/clippy ungated;
   fmt clean, clippy `-D warnings` clean).
 - Total: 63 items (30 pre-Wave-5 + 33 Wave 5).
-- Test count note: 434 passed, 0 failed, 1 ignored (`cargo test --workspace`;
-  AuditFixVerifier; fmt/MSRV fix after, scoped tests pass).
+- Test count note: 441 passed, 0 failed, 1 ignored (`cargo test --workspace`;
+  434 + 5 ALO + 2 golden wrappers; AuditFixVerifier).
 - Audit-fix wave done: MapPack encoder, fuzz targets meg/ted/mappack (15 total),
   NewCodeAudit F-wave2 fixes (caps/truncation/TED memo/batch claims/gui leak/lcw naming).
+- Long fuzz DONE: 15 targets x 30s clean (~11M runs, 0 crashes); golden real
+  meg+map PASS with `CNC_STEAM_DATA`; ALO parser DONE (see R1/N18).

@@ -84,6 +84,18 @@ pub enum MegError {
         needed: usize,
         len: usize,
     },
+    /// ALO input extends past its end: at `offset` needs `needed`
+    /// bytes but the input is `len` bytes.
+    AloTruncated {
+        offset: usize,
+        needed: usize,
+        len: usize,
+    },
+    /// ALO nesting exceeds [`MAX_ALO_DEPTH`]: a node was found at
+    /// `depth` (root depth is 0).
+    AloTooDeep { depth: usize },
+    /// ALO node count exceeds [`MAX_ALO_NODES`].
+    AloTooManyNodes { count: usize },
 }
 
 impl std::fmt::Display for MegError {
@@ -134,6 +146,18 @@ impl std::fmt::Display for MegError {
             } => write!(
                 f,
                 "TED chunk {chunk} truncated: need {needed} bytes at offset {offset}, chunk is {len} bytes"
+            ),
+            MegError::AloTruncated { offset, needed, len } => write!(
+                f,
+                "ALO truncated: need {needed} bytes at offset {offset}, input is {len} bytes"
+            ),
+            MegError::AloTooDeep { depth } => write!(
+                f,
+                "ALO nesting too deep: depth {depth} (max {MAX_ALO_DEPTH})"
+            ),
+            MegError::AloTooManyNodes { count } => write!(
+                f,
+                "ALO too many nodes: {count} (max {MAX_ALO_NODES})"
             ),
         }
     }
@@ -747,6 +771,135 @@ pub fn parse_ted(bytes: &[u8]) -> Result<TedFile, MegError> {
     parse_ted_chunks(&decode_ch(bytes)?)
 }
 
+/// Maximum ALO nesting depth accepted by [`parse_alo`] (root depth 0).
+pub const MAX_ALO_DEPTH: usize = 64;
+
+/// Maximum total ALO nodes accepted by [`parse_alo`].
+pub const MAX_ALO_NODES: usize = 100_000;
+
+/// Kind of an ALO node: a leaf carrying raw payload bytes, or a
+/// container carrying child nodes inline. See [`parse_alo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AloKind {
+    Leaf(Vec<u8>),
+    Container(Vec<AloNode>),
+}
+
+/// One ALO node: a `u32` id plus its leaf payload or container
+/// children. Id semantics beyond the names readable via
+/// [`alo_node_name`] are not interpreted (see [`parse_alo`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AloNode {
+    pub id: u32,
+    pub kind: AloKind,
+}
+
+/// Structural parse of a CH-decoded ALO payload (e.g. from
+/// [`decode_ch`] on a MODELS `.ALO` entry).
+///
+/// Framing measured on a real 629-byte decoded ALO sample, which
+/// parses exactly to EOF: each node is `u32` id followed by `u32`
+/// word (both little-endian). If `word & 0x8000_0000` is set the
+/// node is a container whose child count is `word & 0x7FFF_FFFF`,
+/// with that many child nodes stored inline immediately after the
+/// header. Otherwise the node is a leaf and `word & 0x7FFF_FFFF`
+/// payload bytes follow the header. The sample has two top-level
+/// containers: id 512 with 5 children (513 leaf of 128 bytes, then
+/// four id-514 containers each holding a 515 name leaf and a 518
+/// leaf of 60 bytes) and id 1536 with 1 child (1537 leaf of 83
+/// bytes). The file is therefore parsed as a forest: top-level
+/// nodes are returned in file order until EOF (empty input yields
+/// an empty forest).
+///
+/// Node-id semantics beyond the names readable via
+/// [`alo_node_name`] are blocked: ids are preserved raw and not
+/// interpreted, and leaf payloads other than name leaves are
+/// returned undecoded.
+///
+/// Errors: a header or payload extending past the input is
+/// [`MegError::AloTruncated`]; nesting at or beyond
+/// [`MAX_ALO_DEPTH`] is [`MegError::AloTooDeep`]; more than
+/// [`MAX_ALO_NODES`] total nodes is [`MegError::AloTooManyNodes`].
+pub fn parse_alo(bytes: &[u8]) -> Result<Vec<AloNode>, MegError> {
+    let mut roots = Vec::new();
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < bytes.len() {
+        roots.push(parse_alo_node(bytes, &mut pos, 0, &mut count)?);
+    }
+    Ok(roots)
+}
+
+fn parse_alo_node(
+    bytes: &[u8],
+    pos: &mut usize,
+    depth: usize,
+    count: &mut usize,
+) -> Result<AloNode, MegError> {
+    if depth >= MAX_ALO_DEPTH {
+        return Err(MegError::AloTooDeep { depth });
+    }
+    *count += 1;
+    if *count > MAX_ALO_NODES {
+        return Err(MegError::AloTooManyNodes { count: *count });
+    }
+    let header_offset = *pos;
+    if bytes.len() - *pos < 8 {
+        return Err(MegError::AloTruncated {
+            offset: header_offset,
+            needed: 8,
+            len: bytes.len(),
+        });
+    }
+    let id = u32le(bytes, *pos);
+    let word = u32le(bytes, *pos + 4);
+    *pos += 8;
+    let low = (word & 0x7FFF_FFFF) as usize;
+    if word & 0x8000_0000 != 0 {
+        let mut children = Vec::new();
+        for _ in 0..low {
+            children.push(parse_alo_node(bytes, pos, depth + 1, count)?);
+        }
+        Ok(AloNode {
+            id,
+            kind: AloKind::Container(children),
+        })
+    } else {
+        let payload_offset = *pos;
+        if bytes.len() - *pos < low {
+            return Err(MegError::AloTruncated {
+                offset: payload_offset,
+                needed: low,
+                len: bytes.len(),
+            });
+        }
+        let payload = bytes[*pos..*pos + low].to_vec();
+        *pos += low;
+        Ok(AloNode {
+            id,
+            kind: AloKind::Leaf(payload),
+        })
+    }
+}
+
+/// Name carried by an ALO leaf, if any: payloads shaped as `u16`
+/// little-endian length followed by that many bytes, where the
+/// length equals `payload.len() - 2` and the bytes are valid UTF-8.
+/// Returns `None` for containers and for every other leaf.
+pub fn alo_node_name(node: &AloNode) -> Option<String> {
+    let AloKind::Leaf(payload) = &node.kind else {
+        return None;
+    };
+    if payload.len() < 2 {
+        return None;
+    }
+    let name_len = u16le(payload, 0) as usize;
+    if name_len != payload.len() - 2 {
+        return None;
+    }
+    std::str::from_utf8(&payload[2..]).ok().map(str::to_owned)
+}
+
 const CH_FIRST_HEADER_LEN: usize = 36;
 const CH_FOLLOWING_HEADER_LEN: usize = 20;
 
@@ -1357,5 +1510,145 @@ mod tests {
         assert_eq!(object_ids, vec![10, 20, 9, 11]);
         assert_eq!(ted.chunk3, [140, 0]);
         assert_eq!(ted.chunk5, [8000, 0]);
+    }
+
+    fn alo_leaf(id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn alo_container(id: u32, children: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&(0x8000_0000u32 | children.len() as u32).to_le_bytes());
+        for child in children {
+            out.extend_from_slice(child);
+        }
+        out
+    }
+
+    fn alo_name_payload(name: &str) -> Vec<u8> {
+        let mut out = (name.len() as u16).to_le_bytes().to_vec();
+        out.extend_from_slice(name.as_bytes());
+        out
+    }
+
+    #[test]
+    fn alo_root_container_and_second_root_leaf() {
+        let mut bytes = alo_container(
+            512,
+            &[
+                alo_leaf(513, &[7u8; 128]),
+                alo_leaf(514, &alo_name_payload("Root")),
+            ],
+        );
+        bytes.extend_from_slice(&alo_leaf(1536, &[9u8; 4]));
+        let roots = parse_alo(&bytes).unwrap();
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0].id, 512);
+        match &roots[0].kind {
+            AloKind::Container(children) => {
+                assert_eq!(children.len(), 2);
+                assert_eq!(children[0].id, 513);
+                assert_eq!(children[0].kind, AloKind::Leaf(vec![7u8; 128]));
+                assert_eq!(children[1].id, 514);
+            }
+            other => panic!("expected container, got {other:?}"),
+        }
+        assert_eq!(roots[1].id, 1536);
+        assert_eq!(roots[1].kind, AloKind::Leaf(vec![9u8; 4]));
+    }
+
+    #[test]
+    fn alo_nested_container_depth() {
+        let bytes = alo_container(
+            1,
+            &[alo_container(
+                2,
+                &[alo_container(3, &[alo_leaf(4, b"deep")])],
+            )],
+        );
+        let roots = parse_alo(&bytes).unwrap();
+        assert_eq!(roots.len(), 1);
+        let AloKind::Container(level1) = &roots[0].kind else {
+            panic!("expected container at root");
+        };
+        let AloKind::Container(level2) = &level1[0].kind else {
+            panic!("expected container at depth 1");
+        };
+        let AloKind::Container(level3) = &level2[0].kind else {
+            panic!("expected container at depth 2");
+        };
+        assert_eq!(level3[0].id, 4);
+        assert_eq!(level3[0].kind, AloKind::Leaf(b"deep".to_vec()));
+    }
+
+    #[test]
+    fn alo_truncated_payload_and_header_are_err() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&42u32.to_le_bytes());
+        bytes.extend_from_slice(&10u32.to_le_bytes());
+        bytes.extend_from_slice(&[1, 2, 3]);
+        match parse_alo(&bytes) {
+            Err(MegError::AloTruncated {
+                offset: 8,
+                needed: 10,
+                len: 11,
+            }) => {}
+            other => panic!("expected AloTruncated payload, got {other:?}"),
+        }
+        match parse_alo(&[1, 2, 3]) {
+            Err(MegError::AloTruncated {
+                offset: 0,
+                needed: 8,
+                len: 3,
+            }) => {}
+            other => panic!("expected AloTruncated header, got {other:?}"),
+        }
+        assert_eq!(parse_alo(&[]).unwrap(), Vec::<AloNode>::new());
+    }
+
+    #[test]
+    fn alo_depth_bomb_is_err() {
+        let mut bytes = alo_leaf(9999, &[1]);
+        for i in 0..100u32 {
+            bytes = alo_container(1000 + i, &[bytes]);
+        }
+        match parse_alo(&bytes) {
+            Err(MegError::AloTooDeep { depth }) => assert_eq!(depth, MAX_ALO_DEPTH),
+            other => panic!("expected AloTooDeep, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn alo_node_name_parses_name_leaf_only() {
+        let named = AloNode {
+            id: 515,
+            kind: AloKind::Leaf(alo_name_payload("b_turretA_00")),
+        };
+        assert_eq!(alo_node_name(&named).as_deref(), Some("b_turretA_00"));
+        let plain = AloNode {
+            id: 518,
+            kind: AloKind::Leaf(vec![0u8; 60]),
+        };
+        assert_eq!(alo_node_name(&plain), None);
+        let container = AloNode {
+            id: 512,
+            kind: AloKind::Container(vec![named.clone()]),
+        };
+        assert_eq!(alo_node_name(&container), None);
+        let bad_len = AloNode {
+            id: 515,
+            kind: AloKind::Leaf(vec![9, 0, b'a']),
+        };
+        assert_eq!(alo_node_name(&bad_len), None);
+        let bad_utf8 = AloNode {
+            id: 515,
+            kind: AloKind::Leaf(vec![1, 0, 0xFF]),
+        };
+        assert_eq!(alo_node_name(&bad_utf8), None);
     }
 }
