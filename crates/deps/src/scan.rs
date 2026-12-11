@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 
 use cnc_mix::{crc_name, MixArchive};
 
-use crate::{
-    detect_kind, parse_ini, DepError, EdgeKind, Graph, NodeId, NodeKind, ScanOptions,
-};
+use crate::{detect_kind, parse_ini, DepError, EdgeKind, Graph, NodeId, NodeKind, ScanOptions};
 
 /// Max recursion depth for nested MIX archives (outer archive = depth 0).
 const MAX_MIX_DEPTH: usize = 3;
@@ -28,6 +26,11 @@ pub fn scan_root(root: &Path, opts: &ScanOptions) -> Result<Graph, DepError> {
     // crc id -> entry node id across all archives (first wins on dupes).
     let mut entry_by_id: HashMap<u32, NodeId> = HashMap::new();
     let mut entry_count = 0usize;
+    // INI-looking entry bytes harvested during the first (only) read
+    // of each archive; retained until references resolve against the
+    // complete entry index. Only INI payloads are kept, never whole
+    // archives, and each archive is dropped at the end of its turn.
+    let mut ini_entries = Vec::new();
 
     for path in &mix_files {
         let meta = match std::fs::metadata(path) {
@@ -68,20 +71,24 @@ pub fn scan_root(root: &Path, opts: &ScanOptions) -> Result<Graph, DepError> {
             &mut entry_count,
             opts,
         );
+
+        if opts.parse_ini {
+            collect_ini_entries(&archive, path, &mut ini_entries);
+        }
     }
 
     if opts.parse_ini {
         let mut entry_names: HashMap<u32, String> = HashMap::new();
-        derive_ini_references(&mut g, &entry_by_id, &mut entry_names);
+        derive_ini_references(&mut g, &entry_by_id, &mut entry_names, &ini_entries);
         derive_palette_edges(&mut g, &entry_by_id, &entry_names);
     }
-        if opts.max_entries > 0 && entry_count >= opts.max_entries {
+    if opts.max_entries > 0 && entry_count >= opts.max_entries {
         eprintln!(
             "cncdeps: entry cap {} reached; some entries were not scanned (use --max-entries)",
             opts.max_entries
         );
     }
-Ok(g)
+    Ok(g)
 }
 
 fn collect_mixes(dir: &Path, out: &mut Vec<PathBuf>, visited: &mut HashSet<PathBuf>) {
@@ -145,7 +152,12 @@ fn scan_archive_entries(
             entry.size
         );
         let node = g.add_node(label, kind, detail);
-        g.add_edge(archive_node, node, EdgeKind::Contains, format!("offset {}", entry.offset));
+        g.add_edge(
+            archive_node,
+            node,
+            EdgeKind::Contains,
+            format!("offset {}", entry.offset),
+        );
         entry_by_id.entry(entry.id).or_insert(node);
 
         if kind == NodeKind::Archive && depth + 1 < MAX_MIX_DEPTH {
@@ -230,64 +242,70 @@ fn recurse_entries(
     }
 }
 
+/// INI-looking entry bytes harvested from an archive during its
+/// single read in `scan_root`, before the archive is dropped.
+struct IniEntry {
+    path: PathBuf,
+    entry_id: u32,
+    bytes: Vec<u8>,
+}
+
+/// Copy INI-looking entries out of an already-open archive. Mirrors
+/// the old second pass exactly: every top-level entry is considered
+/// (regardless of the entry cap), in archive order.
+fn collect_ini_entries(archive: &MixArchive, path: &Path, out: &mut Vec<IniEntry>) {
+    for entry in archive.entries() {
+        let Some(bytes) = archive.read(entry.id) else {
+            continue;
+        };
+        if looks_like_ini(bytes) {
+            out.push(IniEntry {
+                path: path.to_path_buf(),
+                entry_id: entry.id,
+                bytes: bytes.to_vec(),
+            });
+        }
+    }
+}
+
 /// Derive INI reference edges: INI text found inside archives yields
 /// key nodes whose values resolve (crc_name) to entry ids.
 fn derive_ini_references(
     g: &mut Graph,
     entry_by_id: &HashMap<u32, NodeId>,
     entry_names: &mut HashMap<u32, String>,
+    ini_entries: &[IniEntry],
 ) {
-    let archive_paths: Vec<(NodeId, PathBuf)> = g
-        .nodes
-        .iter()
-        .filter(|n| n.kind == NodeKind::Archive)
-        .map(|n| (n.id, PathBuf::from(n.detail.split(" [").next().unwrap_or(&n.detail))))
-        .collect();
-
-    for (archive_node, path) in archive_paths {
-        let archive = match MixArchive::open(&path) {
-            Ok(a) => a,
-            Err(_) => continue,
-        };
-        for entry in archive.entries() {
-            let bytes = match archive.read(entry.id) {
-                Some(b) => b,
-                None => continue,
-            };
-            if !looks_like_ini(bytes) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(bytes);
-            let mut section = String::new();
-            for line in parse_ini(&text) {
-                match line {
-                    crate::IniLine::Section(s) => section = s,
-                    crate::IniLine::KeyValue(k, v) => {
-                        let edge_kind = match k.to_ascii_uppercase().as_str() {
-                            "MOVIE" => EdgeKind::Video,
-                            "SOUND" | "VOICE" => EdgeKind::Audio,
-                            _ => EdgeKind::References,
+    for ini in ini_entries {
+        let text = String::from_utf8_lossy(&ini.bytes);
+        let mut section = String::new();
+        for line in parse_ini(&text) {
+            match line {
+                crate::IniLine::Section(s) => section = s,
+                crate::IniLine::KeyValue(k, v) => {
+                    let edge_kind = match k.to_ascii_uppercase().as_str() {
+                        "MOVIE" => EdgeKind::Video,
+                        "SOUND" | "VOICE" => EdgeKind::Audio,
+                        _ => EdgeKind::References,
+                    };
+                    for tok in split_tokens(&v) {
+                        let resolved = resolve_token(&tok, entry_by_id);
+                        let Some((target, full_name)) = resolved else {
+                            continue;
                         };
-                        for tok in split_tokens(&v) {
-                            let resolved = resolve_token(&tok, entry_by_id);
-                            let Some((target, full_name)) = resolved else {
-                                continue;
-                            };
-                            entry_names.entry(target).or_insert(full_name);
-                            let key_label = if section.is_empty() {
-                                k.clone()
-                            } else {
-                                format!("{section}.{k}")
-                            };
-                            let key_node = g.add_node(
-                                key_label,
-                                NodeKind::IniKey,
-                                format!("{}!{:08X}", path.display(), entry.id),
-                            );
-                            if let Some(&target_node) = entry_by_id.get(&target) {
-                                g.add_edge(key_node, target_node, edge_kind, k.clone());
-                            }
-                            let _ = archive_node;
+                        entry_names.entry(target).or_insert(full_name);
+                        let key_label = if section.is_empty() {
+                            k.clone()
+                        } else {
+                            format!("{section}.{k}")
+                        };
+                        let key_node = g.add_node(
+                            key_label,
+                            NodeKind::IniKey,
+                            format!("{}!{:08X}", ini.path.display(), ini.entry_id),
+                        );
+                        if let Some(&target_node) = entry_by_id.get(&target) {
+                            g.add_edge(key_node, target_node, edge_kind, k.clone());
                         }
                     }
                 }
@@ -338,7 +356,8 @@ fn looks_like_ini(bytes: &[u8]) -> bool {
     text.lines().any(|l| {
         let l = l.trim();
         (l.starts_with('[') && l.contains(']'))
-            || l.split_once('=').map_or(false, |(k, _)| !k.trim().is_empty())
+            || l.split_once('=')
+                .map_or(false, |(k, _)| !k.trim().is_empty())
     })
 }
 
@@ -370,7 +389,11 @@ fn derive_palette_edges(
     shapes.sort_by_key(|(id, _)| id.0);
     palettes.sort_by_key(|(id, _)| id.0);
     for (pal_node, pal_name) in &palettes {
-        let pal_stem = pal_name.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let pal_stem = pal_name
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
         if pal_stem.is_empty() {
             continue;
         }
@@ -386,7 +409,6 @@ fn derive_palette_edges(
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

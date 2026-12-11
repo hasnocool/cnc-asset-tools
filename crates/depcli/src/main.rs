@@ -13,7 +13,7 @@
 //! Exit 0 success, 1 runtime error, 2 usage error (usage errors on stderr).
 //! Error prefix: `error: {msg}` on stderr (one prefix for this binary).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::process::ExitCode;
 
 use cnc_deps::{EdgeKind, Graph, NodeId, ScanOptions};
@@ -223,8 +223,8 @@ fn node_json(n: &cnc_deps::Node) -> String {
     )
 }
 
-fn neighbor_json(e: &cnc_deps::Edge, n: &cnc_deps::Node) -> String {
-    format!("{{\"id\": {}, \"label\": \"{}\", \"kind\": \"{:?}\", \"edge\": \"{}\", \"edge_label\": \"{}\"}}", n.id.0, json_escape(&n.label), n.kind, edge_name(e.kind), json_escape(&e.label))
+fn neighbor_json(a: &cnc_deps::Adjacent, n: &cnc_deps::Node) -> String {
+    format!("{{\"id\": {}, \"label\": \"{}\", \"kind\": \"{:?}\", \"edge\": \"{}\", \"edge_label\": \"{}\"}}", n.id.0, json_escape(&n.label), n.kind, edge_name(a.kind), json_escape(&a.label))
 }
 
 /// One JSON object for `stats --json`; keys mirror the text fields.
@@ -258,21 +258,27 @@ fn query_json(
     path: Option<Option<Vec<NodeId>>>,
 ) -> String {
     let id = node.id;
-    let refs_json: Vec<String> = if refs {
-        g.neighbors(id)
-            .filter(|(e, _)| e.to == id)
-            .map(|(e, n)| neighbor_json(e, n))
-            .collect()
+    let adj = if refs || deps {
+        Some(g.adjacency())
     } else {
-        Vec::new()
+        None
     };
-    let deps_json: Vec<String> = if deps {
-        g.neighbors(id)
-            .filter(|(e, _)| e.from == id)
-            .map(|(e, n)| neighbor_json(e, n))
-            .collect()
-    } else {
-        Vec::new()
+    let incident = adj.as_ref().and_then(|a| a.get(&id));
+    let refs_json: Vec<String> = match incident {
+        Some(list) if refs => list
+            .iter()
+            .filter(|a| !a.outgoing)
+            .filter_map(|a| g.node(a.far).map(|n| neighbor_json(a, n)))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let deps_json: Vec<String> = match incident {
+        Some(list) if deps => list
+            .iter()
+            .filter(|a| a.outgoing)
+            .filter_map(|a| g.node(a.far).map(|n| neighbor_json(a, n)))
+            .collect(),
+        _ => Vec::new(),
     };
     let path_json = match &path {
         None => ", \"path\": null".to_string(),
@@ -305,6 +311,45 @@ fn query_json(
 // scan
 // ---------------------------------------------------------------------------
 
+/// Count `*.MIX` files under `dir`, printing `scanning... {n} archives`
+/// to stderr every 100 archives. Mirrors `cnc_deps::scan_root` collection
+/// (recursive, symlink-cycle guarded, case-insensitive extension) and runs
+/// while `scan_root` runs on a worker thread, since `scan_root` exposes no
+/// progress callback. Stderr only; stdout/JSON unchanged.
+fn report_scan_progress(
+    dir: &std::path::Path,
+    visited: &mut HashSet<std::path::PathBuf>,
+    n: &mut usize,
+) {
+    let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(key) {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut dirs = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            dirs.push(p);
+        } else if p
+            .extension()
+            .and_then(|x| x.to_str())
+            .map_or(false, |x| x.eq_ignore_ascii_case("MIX"))
+        {
+            *n += 1;
+            if *n % 100 == 0 {
+                eprintln!("scanning... {n} archives");
+            }
+        }
+    }
+    dirs.sort();
+    for d in dirs {
+        report_scan_progress(&d, visited, n);
+    }
+}
+
 fn cmd_scan(args: &[String]) -> CliResult<ExitCode> {
     let mut root: Option<String> = None;
     let mut opts = ScanOptions::default();
@@ -330,8 +375,17 @@ fn cmd_scan(args: &[String]) -> CliResult<ExitCode> {
     }
     let root = root.ok_or_else(|| CliError::usage("scan needs <root>"))?;
     let start = std::time::Instant::now();
-    let graph =
-        cnc_deps::scan_root(std::path::Path::new(&root), &opts).map_err(|e| e.to_string())?;
+    let root_path = std::path::PathBuf::from(&root);
+    let worker_root = root_path.clone();
+    let worker_opts = opts.clone();
+    let worker = std::thread::spawn(move || cnc_deps::scan_root(&worker_root, &worker_opts));
+    let mut visited = HashSet::new();
+    let mut seen_archives = 0usize;
+    report_scan_progress(&root_path, &mut visited, &mut seen_archives);
+    let graph = worker
+        .join()
+        .map_err(|_| "scan thread panicked".to_string())?
+        .map_err(|e| e.to_string())?;
     let stats = graph.stats();
     let elapsed = start.elapsed();
     println!("scanned {} in {:.2?}", root, elapsed);
@@ -436,17 +490,24 @@ fn cmd_query(args: &[String]) -> CliResult<ExitCode> {
     }
     print_node(node);
 
-    if refs {
-        for (e, n) in g.neighbors(id) {
-            if e.to == id {
-                println!("  <- [refs] {} ({})", n.label, e.label);
+    let adj = if refs || deps {
+        Some(g.adjacency())
+    } else {
+        None
+    };
+    if let Some(list) = adj.as_ref().and_then(|a| a.get(&id)) {
+        if refs {
+            for a in list.iter().filter(|a| !a.outgoing) {
+                if let Some(n) = g.node(a.far) {
+                    println!("  <- [refs] {} ({})", n.label, a.label);
+                }
             }
         }
-    }
-    if deps {
-        for (e, n) in g.neighbors(id) {
-            if e.from == id {
-                println!("  -> [{}] {} ({})", edge_name(e.kind), n.label, e.label);
+        if deps {
+            for a in list.iter().filter(|a| a.outgoing) {
+                if let Some(n) = g.node(a.far) {
+                    println!("  -> [{}] {} ({})", edge_name(a.kind), n.label, a.label);
+                }
             }
         }
     }
@@ -478,6 +539,7 @@ fn edge_name(k: EdgeKind) -> &'static str {
 }
 
 fn shortest_path(g: &Graph, from: NodeId, to: NodeId) -> Option<Vec<NodeId>> {
+    let adj = g.adjacency();
     let mut prev: std::collections::HashMap<NodeId, NodeId> = std::collections::HashMap::new();
     let mut q = VecDeque::new();
     q.push_back(from);
@@ -494,11 +556,12 @@ fn shortest_path(g: &Graph, from: NodeId, to: NodeId) -> Option<Vec<NodeId>> {
             p.reverse();
             return Some(p);
         }
-        for (e, n) in g.neighbors(id) {
-            let _ = e;
-            if seen.insert(n.id) {
-                prev.insert(n.id, id);
-                q.push_back(n.id);
+        if let Some(list) = adj.get(&id) {
+            for a in list {
+                if seen.insert(a.far) {
+                    prev.insert(a.far, id);
+                    q.push_back(a.far);
+                }
             }
         }
     }

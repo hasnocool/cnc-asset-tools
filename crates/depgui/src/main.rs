@@ -75,6 +75,8 @@ struct View {
     drag_moved: bool,
     /// Decoded asset for the selected node (metadata + view/playback).
     preview: Option<Preview>,
+    /// Preview panel hidden (`v` toggles); preview data kept.
+    preview_collapsed: bool,
     groups: Vec<Group>,
     /// Member graph index -> group index.
     member_group: std::collections::HashMap<usize, usize>,
@@ -136,6 +138,16 @@ fn load_graph(path: &str) -> Result<Graph, String> {
     }
 }
 
+const EMPTY_GRAPH_STATUS: &str = "empty graph — drop a graph.json";
+
+fn empty_graph_status(node_count: usize) -> Option<&'static str> {
+    (node_count == 0).then_some(EMPTY_GRAPH_STATUS)
+}
+
+fn drop_failed_status(e: &str) -> String {
+    format!("drop failed: {e}")
+}
+
 impl View {
     fn new(graph: Graph) -> Self {
         let n = graph.nodes.len();
@@ -168,6 +180,7 @@ impl View {
             drag_from: (0.0, 0.0),
             drag_moved: false,
             preview: None,
+            preview_collapsed: false,
             groups: Vec::new(),
             member_group: std::collections::HashMap::new(),
             log: Log::new(false, None),
@@ -352,6 +365,27 @@ impl View {
         (self.viewport.0 as usize / 2).clamp(320, 560)
     }
 
+    fn preview_panel_visible(&self) -> bool {
+        self.preview.is_some() && !self.preview_collapsed
+    }
+
+    fn toggle_preview_panel(&mut self) {
+        self.preview_collapsed = !self.preview_collapsed;
+        self.fit_view();
+    }
+
+    /// Click hit-test: clicks inside a visible preview panel keep the
+    /// current selection; when collapsed, the former panel area
+    /// hit-tests nodes normally.
+    fn click_hit(&self, sx: f32, sy: f32) -> Option<usize> {
+        let panel = self.preview_panel_width() as f32;
+        if self.preview_panel_visible() && sx > self.viewport.0 - panel {
+            self.selected
+        } else {
+            self.hit_test(sx, sy)
+        }
+    }
+
     fn roots(&self) -> Vec<usize> {
         let archives: Vec<usize> = self
             .visible
@@ -471,6 +505,9 @@ impl View {
                 "grouped overview: archives + categories ({} nodes) - click a KIND xN group to expand",
                 self.visible.len()
             );
+        }
+        if let Some(s) = empty_graph_status(self.graph.nodes.len()) {
+            self.status = s.to_string();
         }
         self.layout();
     }
@@ -614,7 +651,7 @@ impl View {
             max.1 = max.1.max(self.pos[i].1 + NODE_H);
         }
         let (mut w, h) = self.viewport;
-        if self.preview.is_some() {
+        if self.preview_panel_visible() {
             w = (w - self.preview_panel_width() as f32).max(240.0);
         }
         let zoom = ((w - 80.0) / (max.0 - min.0 + 1.0))
@@ -1125,6 +1162,9 @@ fn fmt_clock(d: std::time::Duration) -> String {
 }
 
 fn draw_preview(canvas: &mut Canvas, v: &View) {
+    if !v.preview_panel_visible() {
+        return;
+    }
     let Some(p) = &v.preview else { return };
     let pw = v.preview_panel_width();
     let x0 = canvas.w.saturating_sub(pw);
@@ -1247,7 +1287,7 @@ fn draw_log(canvas: &mut Canvas, v: &View) {
     if !v.log.visible {
         return;
     }
-    let area_w = if v.preview.is_some() {
+    let area_w = if v.preview_panel_visible() {
         v.preview_panel_width()
     } else {
         canvas.w
@@ -1281,7 +1321,7 @@ fn draw_legend(canvas: &mut Canvas, v: &View) {
     if pw + 24 > canvas.w as i64 || ph + 24 > canvas.h as i64 {
         return;
     }
-    let preview_w = if v.preview.is_some() { v.preview_panel_width() as i64 } else { 0 };
+    let preview_w = if v.preview_panel_visible() { v.preview_panel_width() as i64 } else { 0 };
     let x0 = canvas.w as i64 - preview_w - pw - 8;
     let y0 = 8i64;
     canvas.rect(x0, y0, pw, ph, 0x00_14_14_1C);
@@ -1407,7 +1447,7 @@ fn draw_view(canvas: &mut Canvas, v: &View) {
     }
     let foot_cols = (canvas.w.saturating_sub(16)) / 8;
     let foot1: String = "q quit  arrows/WASD pan  +/- zoom  drag pan  wheel zoom  click select  t layered  g spring  f focus  n next-arch  p play".chars().take(foot_cols).collect();
-    let foot2: String = "x export  k/K edge-filter  j kind-filter  / search (Enter next, Bksp del, Esc cancel)  r reset  l log  h legend  Esc clear/quit".chars().take(foot_cols).collect();
+    let foot2: String = "x export  k/K edge-filter  j kind-filter  / search (Enter next, Bksp del, Esc cancel)  r reset  l log  h legend  v preview  Esc clear/quit".chars().take(foot_cols).collect();
     canvas.text(8, canvas.h as i64 - 36, &foot1, 0x00_77_77_88);
     canvas.text(8, canvas.h as i64 - 20, &foot2, 0x00_77_77_88);
     draw_legend(canvas, v);
@@ -1538,6 +1578,7 @@ impl App {
                             v.focus = false;
                             v.selected = None;
                             v.preview = None;
+                            v.preview_collapsed = false;
                             v.rebuild_view();
                             v.log.info("view reset");
                         }
@@ -1570,6 +1611,9 @@ impl App {
                         }
                         'h' => {
                             v.show_legend = !v.show_legend;
+                        }
+                        'v' => {
+                            v.toggle_preview_panel();
                         }
                         'a' => v.pan.0 += 40.0,
                         'd' => v.pan.0 -= 40.0,
@@ -1655,6 +1699,22 @@ impl ApplicationHandler for App {
         let surface = softbuffer::Surface::new(context, window.clone())
             .expect("create softbuffer surface");
         if self.view.is_none() {
+            // Best effort: show a scanning status in-window before the
+            // synchronous scan below blocks. The window may not paint
+            // before the scan starts; the stderr line in `load_graph`
+            // remains the reliable signal.
+            if let Some(path) = arg_path() {
+                let is_json = std::path::Path::new(&path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map_or(false, |e| e.eq_ignore_ascii_case("json"));
+                if !is_json {
+                    let mut v = View::new(Graph::default());
+                    v.status = format!("scanning {path} ...");
+                    self.view = Some(v);
+                    window.request_redraw();
+                }
+            }
             match arg_path() {
                 Some(path) => match load_graph(&path) {
                     Ok(g) => {
@@ -1752,12 +1812,7 @@ impl ApplicationHandler for App {
                         ElementState::Released => {
                             v.dragging = false;
                             if !v.drag_moved {
-                                let panel = v.preview_panel_width() as f32;
-                                let hit = if self.cursor.0 > v.viewport.0 - panel {
-                                    v.selected
-                                } else {
-                                    v.hit_test(self.cursor.0, self.cursor.1)
-                                };
+                                let hit = v.click_hit(self.cursor.0, self.cursor.1);
                                 let is_group = hit
                                     .map(|i| v.groups.iter().any(|g| g.node == i))
                                     .unwrap_or(false);
@@ -1820,7 +1875,16 @@ impl ApplicationHandler for App {
                             w.request_redraw();
                         }
                     }
-                    Err(e) => eprintln!("cncdepview: {e}"),
+                    Err(e) => {
+                        eprintln!("cncdepview: {e}");
+                        if let Some(v) = self.view.as_mut() {
+                            v.status = drop_failed_status(&e);
+                            v.log.error(v.status.clone());
+                        }
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
                 }
             }
             _ => {}
@@ -2324,7 +2388,7 @@ mod tests {
 
     #[test]
     fn key_normalisation_is_case_insensitive() {
-        for c in "qftgkrjnp x lhwasd".chars().filter(|c| !c.is_whitespace()) {
+        for c in "qftgkrjnp x lhvasd".chars().filter(|c| !c.is_whitespace()) {
             assert_eq!(normalize_key(c), c.to_ascii_lowercase());
             assert_eq!(normalize_key(c.to_ascii_uppercase()), c.to_ascii_lowercase());
         }
@@ -2389,6 +2453,36 @@ mod tests {
         v.hovered = Some(1);
         let mut c = Canvas::new(800, 600);
         draw_view(&mut c, &v);
+    }
+
+    #[test]
+    fn empty_graph_status_shows_drop_guidance() {
+        assert_eq!(empty_graph_status(0), Some("empty graph — drop a graph.json"));
+        assert_eq!(empty_graph_status(3), None);
+        let v = View::new(Graph::default());
+        assert_eq!(v.status, "empty graph — drop a graph.json");
+    }
+
+    #[test]
+    fn drop_failure_status_is_in_window() {
+        assert_eq!(drop_failed_status("boom"), "drop failed: boom");
+    }
+
+    #[test]
+    fn preview_panel_toggle_collapses_and_restores_clicks() {
+        let mut v = sample_view();
+        v.preview = Some(Preview::group_summary("G", NodeKind::Other, 0, &[]));
+        v.selected = Some(0);
+        assert!(v.preview_panel_visible());
+        let panel_x = v.viewport.0 - 10.0;
+        assert_eq!(v.click_hit(panel_x, 10.0), Some(0), "visible panel keeps selection");
+        v.toggle_preview_panel();
+        assert!(!v.preview_panel_visible());
+        assert_eq!(v.click_hit(panel_x, 10.0), v.hit_test(panel_x, 10.0), "collapsed panel area hit-tests nodes");
+        let (x, y) = v.screen_pos(1);
+        assert_eq!(v.click_hit(x + 2.0, y + 2.0), Some(1));
+        v.toggle_preview_panel();
+        assert!(v.preview_panel_visible());
     }
 }
 

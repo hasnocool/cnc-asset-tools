@@ -39,12 +39,22 @@ pub fn to_json(graph: &Graph) -> String {
         nodes: graph
             .nodes
             .iter()
-            .map(|n| JsonNode { id: n.id.0, label: n.label.clone(), kind: n.kind, detail: n.detail.clone() })
+            .map(|n| JsonNode {
+                id: n.id.0,
+                label: n.label.clone(),
+                kind: n.kind,
+                detail: n.detail.clone(),
+            })
             .collect(),
         edges: graph
             .edges
             .iter()
-            .map(|e| JsonEdge { from: e.from.0, to: e.to.0, kind: e.kind, label: e.label.clone() })
+            .map(|e| JsonEdge {
+                from: e.from.0,
+                to: e.to.0,
+                kind: e.kind,
+                label: e.label.clone(),
+            })
             .collect(),
     };
     serde_json::to_string_pretty(&jg).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
@@ -52,8 +62,7 @@ pub fn to_json(graph: &Graph) -> String {
 
 /// Rebuild a graph from JSON text.
 pub fn from_json(text: &str) -> Result<Graph, DepError> {
-    let jg: JsonGraph =
-        serde_json::from_str(text).map_err(|e| DepError::Json(e.to_string()))?;
+    let jg: JsonGraph = serde_json::from_str(text).map_err(|e| DepError::Json(e.to_string()))?;
     let node_count = jg.nodes.len();
     let mut seen = HashSet::with_capacity(node_count);
     for n in &jg.nodes {
@@ -89,7 +98,12 @@ pub fn from_json(text: &str) -> Result<Graph, DepError> {
                 "edge {from:?} -> {to:?} references missing node"
             )));
         }
-        g.edges.push(crate::Edge { from, to, kind: e.kind, label: e.label });
+        g.edges.push(crate::Edge {
+            from,
+            to,
+            kind: e.kind,
+            label: e.label,
+        });
     }
     Ok(g)
 }
@@ -264,7 +278,13 @@ fn tree_walk(
         None => return,
     };
     let cycle = path.contains(&id);
-    let _ = writeln!(out, "{indent}{} [{}] {}", node.label, node_kind_name(node.kind), node.detail);
+    let _ = writeln!(
+        out,
+        "{indent}{} [{}] {}",
+        node.label,
+        node_kind_name(node.kind),
+        node.detail
+    );
     if cycle || depth >= max_depth {
         if cycle {
             let _ = writeln!(out, "{indent}  (cycle)");
@@ -279,7 +299,16 @@ fn tree_walk(
         let branch = if last { "`- " } else { "|- " };
         let _ = write!(out, "{indent}{branch}[{}] ", edge_kind_name(edge.kind));
         let child_indent = format!("{indent}{} ", if last { "   " } else { "|  " });
-        tree_walk(graph, *to, adj, depth + 1, max_depth, path, out, &child_indent);
+        tree_walk(
+            graph,
+            *to,
+            adj,
+            depth + 1,
+            max_depth,
+            path,
+            out,
+            &child_indent,
+        );
     }
     path.remove(&id);
 }
@@ -301,7 +330,8 @@ mod tests {
 
     #[test]
     fn huge_node_id_rejected() {
-        let text = r#"{"nodes":[{"id":4000000000,"label":"x","kind":"Other","detail":""}],"edges":[]}"#;
+        let text =
+            r#"{"nodes":[{"id":4000000000,"label":"x","kind":"Other","detail":""}],"edges":[]}"#;
         assert!(matches!(from_json(text), Err(DepError::BadGraph(_))));
     }
 }

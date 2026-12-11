@@ -12,8 +12,8 @@
 //! palette. `--palette <file>` reads one (raw 768 bytes via `cnc_imaging`);
 //! if the file embeds its own palette that wins. With neither, a grayscale
 //! ramp (index i -> RGB (i,i,i)) is used — documented fallback, not a
-//! faithful colour match. VQA audio is written at 22050 Hz mono, the format's
-//! standard rate; the VQA decoder does not expose the file's real rate.
+//! faithful colour match. VQA audio is written at the file's real sample
+//! rate and channel count, as exposed by the VQA decoder.
 
 use cnc_imaging as imaging;
 use cnc_mix as mix;
@@ -971,13 +971,6 @@ fn cmd_aud(args: &[String]) -> CliResult<()> {
 // vqa / wsa
 // ---------------------------------------------------------------------------
 
-const VQA_AUDIO_HZ: u32 = 22050;
-
-fn write_raw_audio_wav(path: &Path, samples: &[i16]) -> Result<(), String> {
-    let audio = cnc_aud::Audio::new(VQA_AUDIO_HZ, 1, samples.to_vec());
-    cnc_aud::write_wav(path, &audio).map_err(|e| format!("{}: {e}", path.display()))
-}
-
 fn cmd_vqa(args: &[String]) -> CliResult<()> {
     let Some(sub) = args.first() else {
         return Err(CliError::usage("vqa needs a subcommand (info/decode)"));
@@ -1037,12 +1030,17 @@ fn decode_vqa_to_dir(
     };
 
     std::fs::create_dir_all(outdir).map_err(|e| format!("{}: {e}", outdir.display()))?;
+    let total = anim.frames.len();
     for (i, f) in anim.frames.iter().enumerate() {
         let frame_pal = anim.frame_palette(i, Some(palette)).unwrap_or(palette);
         let img = imaging::Image::from_indices(anim.width, anim.height, f, &frame_pal, None);
         let dest = outdir.join(format!("{:04}.png", i));
         img.save(&dest)
             .map_err(|e| format!("{}: {e}", dest.display()))?;
+        // Stderr progress every 50 frames; silent for short clips (<50).
+        if total >= 50 && (i + 1) % 50 == 0 {
+            eprintln!("frame {}/{total}", i + 1);
+        }
     }
     println!(
         "{file}: {} frames written to {}",
@@ -1090,12 +1088,17 @@ fn cmd_wsa(args: &[String]) -> CliResult<()> {
 
     let outdir = Path::new(&rest[1]);
     std::fs::create_dir_all(outdir).map_err(|e| format!("{}: {e}", outdir.display()))?;
+    let total = anim.frames.len();
     for (i, img) in anim.render_rgba(&palette).iter().enumerate() {
         let dest = outdir.join(format!("{:04}.png", i));
         let conv = imaging::Image::from_rgba(img.width, img.height, img.rgba.clone())
             .map_err(|e| format!("{e:?}"))?;
         conv.save(&dest)
             .map_err(|e| format!("{}: {e}", dest.display()))?;
+        // Stderr progress every 50 frames; silent for short clips (<50).
+        if total >= 50 && (i + 1) % 50 == 0 {
+            eprintln!("frame {}/{total}", i + 1);
+        }
     }
     println!(
         "{}: {} frames written to {}",

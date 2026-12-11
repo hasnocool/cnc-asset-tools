@@ -13,6 +13,10 @@ pub struct ScanOptions {
 
 impl Default for ScanOptions {
     fn default() -> Self {
-        ScanOptions { parse_ini: true, max_entries: 100_000, dedupe_archives: true }
+        ScanOptions {
+            parse_ini: true,
+            max_entries: 100_000,
+            dedupe_archives: true,
+        }
     }
 }

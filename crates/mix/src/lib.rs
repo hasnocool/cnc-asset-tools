@@ -3,7 +3,7 @@
 /// MIX archive formats handled:
 ///
 /// * **Classic** (TD / early RA): 6-byte header — `u16 count`, `u32 size`
-///   (total file size) — then `count` 12-byte index entries (`u32 id`,
+///   (data-section size) — then `count` 12-byte index entries (`u32 id`,
 ///   `u32 offset`, `u32 size`), then the data section. Entry offsets are
 ///   relative to the start of the data section.
 /// * **Newer** (RA/TS): 10-byte header — `u16 zero`, `u16 flags` (bit 0x01 =
@@ -38,7 +38,7 @@ pub enum MixError {
     TooManyEntries(usize),
 }
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 impl std::fmt::Display for MixError {
@@ -212,6 +212,12 @@ fn parse_index(
         let id = u32::from_le_bytes(slice[o..o + 4].try_into().unwrap());
         let off = u32::from_le_bytes(slice[o + 4..o + 8].try_into().unwrap());
         let sz = u32::from_le_bytes(slice[o + 8..o + 12].try_into().unwrap());
+        // Duplicate ids in crafted archives: first occurrence wins.
+        // Later rows are dropped from both `index` and `entry_cache`
+        // so `entries()` and `read()` always agree.
+        if index.contains_key(&id) {
+            continue;
+        }
         index.insert(id, (off, sz));
         entry_cache.push(MixEntry { id, offset: off, size: sz });
     }
@@ -330,13 +336,51 @@ fn decrypt_newer(data: Vec<u8>, path: PathBuf, flags: u16) -> Result<MixArchive,
     Ok(MixArchive { path, data, index, entry_cache, has_digest: flags & 0x0001 != 0, data_start })
 }
 
+/// Checked data-section layout for `create`: total size and per-entry
+/// data-section-relative offsets, rejecting any value above `u32::MAX`
+/// instead of silently wrapping. Accumulates in `u64` and names the
+/// offending entry (or the total) in the error.
+fn checked_layout(sizes: &[usize]) -> std::io::Result<(u32, Vec<u32>)> {
+    let mut total: u64 = 0;
+    let mut offsets = Vec::with_capacity(sizes.len());
+    for (i, &size) in sizes.iter().enumerate() {
+        if size as u64 > u32::MAX as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("entry {i} size {size} exceeds u32::MAX"),
+            ));
+        }
+        let offset = u32::try_from(total).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("entry {i} offset {total} exceeds u32::MAX"),
+            )
+        })?;
+        offsets.push(offset);
+        total += size as u64;
+        if total > u32::MAX as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("total data size exceeds u32::MAX at entry {i}"),
+            ));
+        }
+    }
+    Ok((total as u32, offsets))
+}
+
 /// Create a classic-format MIX archive at `path` with the given entries.
 ///
 /// `entries` are `(name, data)` pairs, written in the order given; ids come
-/// from `crc_name` of each name. Layout: `u16 count`, `u32 total file size`,
-/// then `count` 12-byte index rows (`id`, data-section-relative `offset`,
-/// `size`), then the concatenated file data. No digest, no encryption — the
-/// plain form any game build reads.
+/// from `crc_name` of each name. Layout: `u16 count`, `u32` data-section
+/// size (not total file size), then `count` 12-byte index rows (`id`,
+/// data-section-relative `offset`, `size`), then the concatenated file
+/// data. No digest, no encryption — the plain form any game build reads.
+///
+/// Rejects with `InvalidInput`: more than `u16::MAX` entries, duplicate
+/// names/ids (exact duplicates and `crc_name` collisions, including
+/// case-insensitive ones — rejected rather than deduped so no entry is
+/// silently dropped), and any entry size, offset, or total data size
+/// exceeding `u32::MAX` (checked, never wrapped).
 pub fn create(path: &Path, entries: &[(String, Vec<u8>)]) -> std::io::Result<()> {
     if entries.len() > u16::MAX as usize {
         return Err(std::io::Error::new(
@@ -344,26 +388,39 @@ pub fn create(path: &Path, entries: &[(String, Vec<u8>)]) -> std::io::Result<()>
             format!("{} entries exceeds the MIX u16 count limit", entries.len()),
         ));
     }
-
-    let data_size: usize = entries.iter().map(|(_, d)| d.len()).sum();
+    let mut seen: HashSet<u32> = HashSet::with_capacity(entries.len());
+    for (name, _) in entries {
+        let id = crc_name(name);
+        if !seen.insert(id) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("duplicate entry name {name:?} (id {id:#010x})"),
+            ));
+        }
+    }
+    let sizes: Vec<usize> = entries.iter().map(|(_, d)| d.len()).collect();
+    let (data_size, offsets) = checked_layout(&sizes)?;
     let index_size = entries.len() * 12;
-    let total = 6 + index_size + data_size;
-
+    let total = 6usize
+        .checked_add(index_size)
+        .and_then(|n| n.checked_add(data_size as usize))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "total archive size overflows usize",
+            )
+        })?;
     let mut buf = Vec::with_capacity(total);
     buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&(data_size as u32).to_le_bytes());
-
-    let mut offset = 0u32;
-    for (name, data) in entries {
+    buf.extend_from_slice(&data_size.to_le_bytes());
+    for ((name, data), &offset) in entries.iter().zip(&offsets) {
         buf.extend_from_slice(&crc_name(name).to_le_bytes());
         buf.extend_from_slice(&offset.to_le_bytes());
         buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        offset += data.len() as u32;
     }
     for (_, data) in entries {
         buf.extend_from_slice(data);
     }
-
     std::fs::write(path, &buf)
 }
 
@@ -617,6 +674,69 @@ mod tests {
     }
 
     #[test]
+    fn checked_layout_rejects_overflow() {
+        // Valid layout.
+        assert_eq!(checked_layout(&[3, 4]).unwrap(), (7, vec![0, 3]));
+        assert_eq!(checked_layout(&[]).unwrap(), (0, vec![]));
+        // Single entry larger than u32::MAX (64-bit only constructible size).
+        let err = checked_layout(&[u32::MAX as usize + 1]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("entry 0"), "{err}");
+        // Cumulative total wraps past u32::MAX at entry 1.
+        let err = checked_layout(&[u32::MAX as usize, 1]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("total"), "{err}");
+        assert!(err.to_string().contains("entry 1"), "{err}");
+    }
+
+    #[test]
+    fn create_rejects_duplicate_names() {
+        let path = std::env::temp_dir().join("cnc-mix-tests/dup.mix");
+        // Exact duplicate.
+        let entries = vec![
+            ("A.TXT".to_string(), b"x".to_vec()),
+            ("A.TXT".to_string(), b"y".to_vec()),
+        ];
+        let err = create(&path, &entries).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("A.TXT"), "{err}");
+        // Case-insensitive duplicate: crc_name uppercases, so ids collide.
+        let entries = vec![
+            ("A.TXT".to_string(), b"x".to_vec()),
+            ("a.txt".to_string(), b"y".to_vec()),
+        ];
+        let err = create(&path, &entries).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("a.txt"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_id_archive_entries_and_read_agree() {
+        // Crafted classic archive: two index rows with the same id.
+        // First occurrence wins in both entries() and read().
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&11u32.to_le_bytes()); // data-section size
+        for (off, sz) in [(0u32, 5u32), (5u32, 6u32)] {
+            bytes.extend_from_slice(&42u32.to_le_bytes());
+            bytes.extend_from_slice(&off.to_le_bytes());
+            bytes.extend_from_slice(&sz.to_le_bytes());
+        }
+        bytes.extend_from_slice(b"firstsecond");
+        let archive = MixArchive::from_data(bytes).unwrap();
+        assert_eq!(archive.entries().len(), 1, "later duplicate row dropped");
+        assert_eq!(
+            archive.entries()[0],
+            MixEntry {
+                id: 42,
+                offset: 0,
+                size: 5
+            }
+        );
+        assert_eq!(archive.read(42), Some(&b"first"[..]));
+    }
+
+    #[test]
     fn mixes_in_lists_case_insensitive_sorted() {
         let dir = std::env::temp_dir().join("cnc-mix-tests/mixes");
         std::fs::create_dir_all(&dir).unwrap();
@@ -666,7 +786,10 @@ mod tests {
         let dir = std::env::temp_dir().join("cnc-mix-tests/vdf-library");
         let game = dir.join("CnCRemastered");
         std::fs::create_dir_all(&game).unwrap();
-        let vdf = format!("\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\"{}\"\n\t}}\n}}\n", dir.display());
+        let vdf = format!(
+            "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\"{}\"\n\t}}\n}}\n",
+            dir.display()
+        );
         assert_eq!(find_install_in_vdf(&vdf), Some(game));
         let _ = std::fs::remove_dir_all(&dir);
     }

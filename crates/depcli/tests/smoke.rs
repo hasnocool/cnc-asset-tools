@@ -35,25 +35,45 @@ fn stats_query_tree_dot_mermaid_succeed() {
     let p = path.to_str().unwrap();
 
     let out = run(&["stats", p]);
-    assert!(out.status.success(), "stats: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stats: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(s.contains("nodes: 3"), "stats output: {s}");
     assert!(s.contains("edges: 3"), "stats output: {s}");
 
     let out = run(&["query", p, "TANK.SHP"]);
-    assert!(out.status.success(), "query: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "query: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(String::from_utf8_lossy(&out.stdout).contains("TANK.SHP"));
 
     let out = run(&["tree", p, "TEST.MIX"]);
-    assert!(out.status.success(), "tree: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "tree: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(String::from_utf8_lossy(&out.stdout).contains("TANK.SHP"));
 
     let out = run(&["dot", p]);
-    assert!(out.status.success(), "dot: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "dot: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(String::from_utf8_lossy(&out.stdout).contains("digraph"));
 
     let out = run(&["mermaid", p]);
-    assert!(out.status.success(), "mermaid: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "mermaid: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(String::from_utf8_lossy(&out.stdout).contains("flowchart"));
 }
 

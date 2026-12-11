@@ -3,6 +3,7 @@ name = "cnc-dep-viewer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "winit GUI: interactive asset dependency graph viewer"
 
 [[bin]]

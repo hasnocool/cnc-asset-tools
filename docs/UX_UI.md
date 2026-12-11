@@ -207,6 +207,9 @@ single frame to a path with an extension, otherwise `{:04}.png` files in a
 directory. `discover` with no install prints `no C&C Remastered install
 found` then `set CNC_STEAM_DATA or install via Steam` (stdout, exit 0);
 with an install but no mixes it prints `  (no .MIX files found)`.
+`vqa decode`/`wsa decode` print `frame {n}/{total}` to stderr every 50
+frames when the clip has at least 50 frames (silent below that); stdout
+final line unchanged.
 
 ```text
 +----------------------------------------------------------------------------------------------------------------------+
@@ -338,7 +341,9 @@ to `--out <file>` with no stdout text.
 Notes: `scan` prints `scanned {root} in {elapsed:.2?}`, then
 `nodes: {n} ({k} kinds)` with one `  {Kind:?}: {n}` line per kind, then
 `edges: {n}` with one `  {EdgeKind:?}: {n}` line per edge kind, then
-`wrote {path}` when `--out` is given. `stats` prints the same counts
+`wrote {path}` when `--out` is given. While walking, `scan` prints
+`scanning... {n} archives` to stderr every 100 archives (stdout unchanged).
+`stats` prints the same counts
 without the `scanned`/`wrote` lines. `query` prints
 `node {id}: {label} [kind: {Kind:?}]` and `  detail: {detail}`; `--refs`
 adds `  <- [refs] {label} ({edge label})` lines, `--deps` adds
@@ -389,8 +394,13 @@ winit + softbuffer. Window title: `cncdepview — {path}`, or
 `cncdepview — usage: cncdepview <graph.json | asset-root>` when no path is
 given. Initial inner size 1200x800 logical pixels. Argument is a graph
 JSON (`.json`) or an asset root directory (scanned synchronously; prints
-`scanning {path} ...` to stderr first). A dropped file at runtime reloads
-the graph. `--help`/`-h` prints usage to stdout and exits 0. With no
+`scanning {path} ...` to stderr first; before the blocking scan the
+in-window status is set to `scanning {path} ...` and a redraw requested
+(best effort; the window may not paint before the scan starts)). A dropped file at runtime reloads
+the graph; a failed drop sets the in-window status to `drop failed: {e}`
+(also printed to stderr). An empty graph (0 nodes) shows the in-window
+status `empty graph — drop a graph.json`.
+`--help`/`-h` prints usage to stdout and exits 0. With no
 path, the window is created first; then `cncdepview: give a graph JSON
 or asset root` prints to stderr and the event loop exits 0 (window flash,
 exit 0).
@@ -409,7 +419,7 @@ On-screen text (all from `draw_view` in code):
   `t layered  g spring  f focus  n next-arch  p play`
   and
   `x export  k/K edge-filter  j kind-filter  / search (Enter next, Bksp del,`
-  `Esc cancel)  r reset  l log  h legend  Esc clear/quit`
+  `Esc cancel)  r reset  l log  h legend  v preview  Esc clear/quit`
 
 Keybindings (from `handle_key` in code; letter bindings are
 case-insensitive except `K`): `q` quit (exit 0); arrows and
@@ -423,7 +433,10 @@ Audio -> Video -> Palette -> Other -> all; non-matching nodes are dimmed
 and their edges hidden); `/` search (type, Enter = next match and repeat while searching, Esc = cancel and clear);
 `r` reset view (clears focus, selection, preview); `n` next archive;
 `p` play/pause preview media; `x` export preview still to
-`cncdepview_preview.png`; `l` toggle log panel; `h` toggle legend; Esc
+`cncdepview_preview.png`; `l` toggle log panel; `h` toggle legend; `v`
+toggle preview panel (default expanded; when collapsed the canvas uses
+the full width and clicks in the former panel area hit-test nodes
+normally); Esc
 clears search, then preview, then log panel, and quits only when nothing
 is left to clear (single handling site in `handle_key`).
 
@@ -589,7 +602,8 @@ is active (Esc exits search). The header status shows
 ```
 
 Preview panel facts (from `draw_preview` / `preview.rs` in code): panel
-width is half the viewport clamped to 320..560 px, drawn on the right.
+width is half the viewport clamped to 320..560 px, drawn on the right
+unless collapsed with `v` (default expanded).
 Title is `{Kind:?} {label}`; meta lines include `kind: {Kind:?}`,
 `label: {label}`, `source: {detail}`, then media-specific lines such as
 `size: {w}x{h}`, `frames: {n}`, `fps: {fps:.2}`, `audio: {hz} Hz, {ch} ch,
@@ -702,7 +716,7 @@ kind tags `MIX`, `SHP`, `VQA`, `WSA`, `IMAGE`, `AUD`, `PAL`, or `?` for an
 unknown MIX entry; empty list shows `(empty)`; empty preview shows
 `no file loaded - drop a file on the window`. Colours: background `rgb(24,24,28)`, top bar
 `rgb(36,36,44)`, text `rgb(220,220,220)`, dim `rgb(140,140,150)`,
-selection `rgb(60,90,160)`, warning `rgb(230,180,60)`, waveform
+selection `rgb(60,90,160)`, waveform
 `rgb(90,220,120)`, border `rgb(70,70,80)`. Images blit nearest-neighbour,
 fit to panel, over an 8px checkerboard (`rgb(70,70,70)` / `rgb(40,40,40)`).
 
@@ -710,6 +724,7 @@ Status strings (from code): initial
 `Open a file: cncviewer <path>, or drop one on the window`; directory
 `{path}: {n} assets — Up/Down select, Enter preview, q quit`; MIX
 `MIX {path}: {n} entries — Up/Down select, Enter preview, q quit`;
+zero assets (directory or MIX) instead show `no known assets in {path}`;
 failures `scan failed: {e}`, `not found: {path}`, `MIX open failed: {e}`,
 `load failed: {e}`, `{label}: {e}`. Content summaries: `{title}: {w}x{h}`
 (image), `SHP: {w}x{h}, frame {cur}/{total}`, `ANIM: {w}x{h}, {fps:.0}
@@ -720,7 +735,7 @@ fps, frame {cur}/{total}`, `AUD: {hz} Hz, {ch} ch, {secs:.2} s`,
 +----------------------------------------------------------------------------------------------------------------------+
 | cncviewer window - empty state and MIX list                                                                          |
 +----------------------------------------------------------------------------------------------------------------------+
-| cncviewer - C&C asset viewer                                                                                         |
+| cncviewer — C&C asset viewer                                                                                         |
 | Open a file: cncviewer <path>, or drop one on the window                                                             |
 | q quit  Esc close  s save PNG  Up/Dn/click/wheel navigate  Enter/dbl-click preview  </> frame  Space play            |
 |                                                                                                                      |
@@ -732,7 +747,7 @@ fps, frame {cur}/{total}`, `AUD: {hz} Hz, {ch} ch, {secs:.2} s`,
 | <future: recent-files slot>                                                                                          |
 |                                                                                                                      |
 | $ cncviewer GENERAL.MIX                                                                                              |
-| MIX /path/GENERAL.MIX: 42 entries - Up/Down select, Enter preview, q quit   (status line 1)                          |
+| MIX /path/GENERAL.MIX: 42 entries — Up/Down select, Enter preview, q quit   (status line 1)                          |
 |   1 SHP  TANK.SHP                                     | no file loaded                                               |
 |   2 IMAGE ICON.PCX                                   |                                                               |
 |   3 AUD  THEME.AUD                                   |                                                               |
@@ -746,7 +761,7 @@ fps, frame {cur}/{total}`, `AUD: {hz} Hz, {ch} ch, {secs:.2} s`,
 +----------------------------------------------------------------------------------------------------------------------+
 | cncviewer window - SHP shape preview (Space plays at 10 fps)                                                         |
 +----------------------------------------------------------------------------------------------------------------------+
-| cncviewer - C&C asset viewer                                                                                         |
+| cncviewer — C&C asset viewer                                                                                         |
 | SHP: 48x32, frame 1/8  |  no palette found; using grayscale ramp                                                     |
 | q quit  Esc close  s save PNG  Up/Dn/PgUp/PgDn/Home/End navigate  Enter preview  </> frame  Space play               |
 |                                                                                                                      |
@@ -767,7 +782,7 @@ fps, frame {cur}/{total}`, `AUD: {hz} Hz, {ch} ch, {secs:.2} s`,
 +----------------------------------------------------------------------------------------------------------------------+
 | cncviewer window - animation, audio waveform, palette, image previews                                                |
 +----------------------------------------------------------------------------------------------------------------------+
-| cncviewer - C&C asset viewer                                                                                         |
+| cncviewer — C&C asset viewer                                                                                         |
 | ANIM: 320x200, 15 fps, frame 1/120                                                                                   |
 | q quit  Esc close  s save PNG  Up/Dn/PgUp/PgDn/Home/End navigate  Enter preview  </> frame  Space play               |
 |                                                                                                                      |

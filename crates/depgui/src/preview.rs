@@ -67,10 +67,6 @@ pub struct AudioTrack {
 }
 
 impl AudioTrack {
-    pub fn new(samples: Vec<i16>, sample_rate: u32, channels: u8) -> AudioTrack {
-        Self::new_with(samples, sample_rate, channels, true)
-    }
-
     /// `autoplay=false` prepares the track without writing/spawning anything
     /// (headless renders and audits); `start` can still play it later.
     pub fn new_with(
@@ -246,14 +242,6 @@ impl Preview {
             }
         };
         Preview { title, kind: node.kind, meta, media, diagnostics }
-    }
-
-    pub fn is_playing(&self) -> bool {
-        match &self.media {
-            Media::Anim { playing, .. } => *playing,
-            Media::Audio(track) => track.playing,
-            _ => false,
-        }
     }
 
     /// Advance animation; returns true when a redraw is needed.

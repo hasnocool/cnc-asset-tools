@@ -211,6 +211,13 @@ pub fn scaled_metrics(scale: u32) -> (i64, i64, i64, i64) {
     (glyph_w, glyph_h, row_h, top_h)
 }
 
+/// Below this window width the list shrinks toward `LIST_W_MIN_NARROW`
+/// instead of the usual 160px floor, so the preview keeps the remainder
+/// (GUI-06). At the 320px minimum width the list is 120px and the
+/// preview gets 192px instead of ~152px.
+const NARROW_WINDOW_W: i64 = 480;
+const LIST_W_MIN_NARROW: i64 = 120;
+
 /// Layout geometry.
 pub struct Layout {
     pub width: i64,
@@ -232,9 +239,6 @@ pub struct Layout {
     pub row_h: i64,
 }
 
-/// Row height at 1x scale. Scaled layouts use `Layout::row_h`.
-pub const ROW_H: i64 = font::GLYPH_H as i64 + 2;
-
 impl Layout {
     pub fn new(width: i64, height: i64) -> Layout {
         Self::new_with_scale(width, height, 1)
@@ -243,7 +247,8 @@ impl Layout {
     pub fn new_with_scale(width: i64, height: i64, scale: u32) -> Layout {
         let scale = normalize_font_scale(scale);
         let (glyph_w, glyph_h, row_h, top_h) = scaled_metrics(scale);
-        let list_w = (width / 3).clamp(160, 400);
+        let wide = width >= NARROW_WINDOW_W;
+        let list_w = (width / 3).clamp(if wide { 160 } else { LIST_W_MIN_NARROW }, if wide { 400 } else { 160 }).min((width - 8).max(1));
         let list_x = 0;
         let list_y = top_h;
         let list_h = height - top_h;
@@ -275,7 +280,6 @@ pub const COLOR_TOP: u32 = rgb(36, 36, 44);
 pub const COLOR_TEXT: u32 = rgb(220, 220, 220);
 pub const COLOR_DIM: u32 = rgb(140, 140, 150);
 pub const COLOR_SEL: u32 = rgb(60, 90, 160);
-pub const COLOR_WARN: u32 = rgb(230, 180, 60);
 pub const COLOR_WAVE: u32 = rgb(90, 220, 120);
 pub const COLOR_BORDER: u32 = rgb(70, 70, 80);
 
@@ -284,7 +288,8 @@ pub fn draw_status(canvas: &mut Canvas, layout: &Layout, lines: [&str; 2]) {
     canvas.scale = layout.scale;
     canvas.rect_fill(0, 0, layout.width, layout.top_h, COLOR_TOP);
     canvas.hline(0, layout.width, layout.top_h, COLOR_BORDER);
-    canvas.text(4, 2, lines[0], COLOR_TEXT);
+    let line0 = truncate_to_pixel_width(lines[0], layout.width - 8, layout.glyph_w);
+    canvas.text(4, 2, &line0, COLOR_TEXT);
     canvas.text(4, layout.glyph_h + 4, lines[1], COLOR_DIM);
 }
 
@@ -333,6 +338,27 @@ fn truncate_to_width(s: &str, max_chars: usize) -> String {
     } else {
         let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{cut}\u{2026}")
+    }
+}
+
+/// Ellipsis-truncate `s` to fit `max_px` pixels at `glyph_w` pixels per
+/// character (GUI-06). Strings that fit are returned unchanged; longer
+/// strings end in `...` and never exceed `max_px` (when `max_px` holds
+/// at least one glyph). Widths holding under four glyphs degrade to
+/// that many dots.
+fn truncate_to_pixel_width(s: &str, max_px: i64, glyph_w: i64) -> String {
+    let max_chars = (max_px / glyph_w.max(1)).max(0) as usize;
+    if max_chars >= s.chars().count() {
+        return s.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars >= 4 {
+        let cut: String = s.chars().take(max_chars - 3).collect();
+        format!("{cut}...")
+    } else {
+        ".".repeat(max_chars)
     }
 }
 
@@ -514,15 +540,15 @@ mod tests {
 
     #[test]
     fn scaled_metrics_and_layout() {
-        assert_eq!(scaled_metrics(1), (8, 8, ROW_H, 2 * ROW_H));
+        assert_eq!(scaled_metrics(1), (8, 8, 10, 20));
         assert_eq!(scaled_metrics(2), (16, 16, 18, 36));
         assert_eq!(normalize_font_scale(0), 1);
         assert_eq!(normalize_font_scale(9), 2);
         let l1 = Layout::new(1024, 640);
         let l2 = Layout::new_with_scale(1024, 640, 2);
         assert_eq!(l1.scale, 1);
-        assert_eq!(l1.row_h, ROW_H);
-        assert_eq!(l1.top_h, 2 * ROW_H);
+        assert_eq!(l1.row_h, 10);
+        assert_eq!(l1.top_h, 20);
         assert_eq!(l2.scale, 2);
         assert_eq!(l2.glyph_w, 16);
         assert_eq!(l2.row_h, 18);
@@ -544,5 +570,29 @@ mod tests {
         assert_eq!(n2, n1 * 4);
         assert_eq!(Canvas::text_size_scaled("Hi", 2), (32, 16));
         assert_eq!(Canvas::text_size("Hi"), (16, 8));
+    }
+
+    #[test]
+    fn truncate_to_pixel_width_fits_and_ellipsizes() {
+        assert_eq!(truncate_to_pixel_width("short", 80, 8), "short");
+        assert_eq!(truncate_to_pixel_width("1234567890", 72, 8), "123456...");
+        assert_eq!(truncate_to_pixel_width("1234567890", 80, 16), "12...");
+        assert_eq!(truncate_to_pixel_width("1234567890", 24, 8), "...");
+        assert_eq!(truncate_to_pixel_width("1234567890", 16, 8), "..");
+        assert_eq!(truncate_to_pixel_width("1234567890", 0, 8), "");
+        assert_eq!(truncate_to_pixel_width("", 0, 8), "");
+    }
+
+    #[test]
+    fn narrow_layout_shrinks_list_and_grows_preview() {
+        let min = Layout::new(320, 200);
+        assert_eq!(min.list_w, 120);
+        assert_eq!(min.prev_w, 192);
+        let just_narrow = Layout::new(479, 200);
+        assert_eq!(just_narrow.list_w, 159);
+        let wide = Layout::new(480, 200);
+        assert_eq!(wide.list_w, 160);
+        let big = Layout::new(1024, 640);
+        assert_eq!(big.list_w, 341);
     }
 }

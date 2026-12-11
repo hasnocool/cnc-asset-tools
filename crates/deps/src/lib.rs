@@ -100,6 +100,19 @@ pub struct Graph {
     pub edges: Vec<Edge>,
 }
 
+/// One directed incidence entry in a [`Graph::adjacency`] index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Adjacent {
+    pub kind: EdgeKind,
+    /// Far endpoint of the edge.
+    pub far: NodeId,
+    /// `true` when the indexed node is the edge's `from` endpoint,
+    /// `false` when it is the `to` endpoint. A self-loop yields both
+    /// an outgoing and an incoming entry.
+    pub outgoing: bool,
+    pub label: String,
+}
+
 /// Aggregate counts per node kind / edge kind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GraphStats {
@@ -118,19 +131,23 @@ impl Graph {
         detail: impl Into<String>,
     ) -> NodeId {
         let id = NodeId(self.nodes.len() as u32);
-        self.nodes.push(Node { id, label: label.into(), kind, detail: detail.into() });
+        self.nodes.push(Node {
+            id,
+            label: label.into(),
+            kind,
+            detail: detail.into(),
+        });
         id
     }
 
     /// Append an edge between existing node ids.
-    pub fn add_edge(
-        &mut self,
-        from: NodeId,
-        to: NodeId,
-        kind: EdgeKind,
-        label: impl Into<String>,
-    ) {
-        self.edges.push(Edge { from, to, kind, label: label.into() });
+    pub fn add_edge(&mut self, from: NodeId, to: NodeId, kind: EdgeKind, label: impl Into<String>) {
+        self.edges.push(Edge {
+            from,
+            to,
+            kind,
+            label: label.into(),
+        });
     }
 
     pub fn node(&self, id: NodeId) -> Option<&Node> {
@@ -138,10 +155,11 @@ impl Graph {
     }
 
     /// All edges touching `id` (either direction) with the far node.
-    pub fn neighbors(
-        &self,
-        id: NodeId,
-    ) -> impl Iterator<Item = (&Edge, &Node)> {
+    ///
+    /// O(E) per call: scans every edge. For repeated walks (BFS,
+    /// subgraph, multi-node queries) build [`Graph::adjacency`] once
+    /// (O(N+E)) and walk the index instead.
+    pub fn neighbors(&self, id: NodeId) -> impl Iterator<Item = (&Edge, &Node)> {
         self.edges.iter().filter_map(move |e| {
             let far = if e.from == id {
                 e.to
@@ -154,8 +172,41 @@ impl Graph {
         })
     }
 
+    /// Adjacency index: every node mapped to its incident edges in
+    /// both directions (see [`Adjacent`]). Built in O(N+E); entries
+    /// per node preserve edge order. Edges whose endpoints are not
+    /// present in `nodes` are skipped, matching [`Graph::neighbors`].
+    pub fn adjacency(&self) -> HashMap<NodeId, Vec<Adjacent>> {
+        let mut adj = HashMap::new();
+        for n in &self.nodes {
+            adj.insert(n.id, Vec::new());
+        }
+        for e in &self.edges {
+            if self.node(e.from).is_none() || self.node(e.to).is_none() {
+                continue;
+            }
+            adj.entry(e.from).or_default().push(Adjacent {
+                kind: e.kind,
+                far: e.to,
+                outgoing: true,
+                label: e.label.clone(),
+            });
+            adj.entry(e.to).or_default().push(Adjacent {
+                kind: e.kind,
+                far: e.from,
+                outgoing: false,
+                label: e.label.clone(),
+            });
+        }
+        adj
+    }
+
     pub fn stats(&self) -> GraphStats {
-        let mut st = GraphStats { nodes: self.nodes.len(), edges: self.edges.len(), ..Default::default() };
+        let mut st = GraphStats {
+            nodes: self.nodes.len(),
+            edges: self.edges.len(),
+            ..Default::default()
+        };
         for n in &self.nodes {
             *st.by_kind.entry(n.kind).or_default() += 1;
         }
@@ -168,15 +219,20 @@ impl Graph {
     /// Sub-graph within `depth` hops of any root (edges traversed in both
     /// directions, BFS). Node ids are renumbered from 0; edges follow.
     pub fn subgraph(&self, roots: &[NodeId], depth: usize) -> Graph {
-        let mut frontier: HashSet<NodeId> =
-            roots.iter().copied().filter(|r| self.node(*r).is_some()).collect();
+        let adj = self.adjacency();
+        let mut frontier: HashSet<NodeId> = roots
+            .iter()
+            .copied()
+            .filter(|r| self.node(*r).is_some())
+            .collect();
         let mut kept: HashSet<NodeId> = frontier.clone();
         for _ in 0..depth {
             let mut next = HashSet::new();
             for id in &frontier {
-                for (e, n) in self.neighbors(*id) {
-                    next.insert(n.id);
-                    let _ = e;
+                if let Some(edges) = adj.get(id) {
+                    for a in edges {
+                        next.insert(a.far);
+                    }
                 }
             }
             frontier = next.difference(&kept).copied().collect();
@@ -290,7 +346,9 @@ pub fn ini_filename_tokens(text: &str) -> Vec<String> {
                 // Filename heuristic: [A-Z0-9_\-] body plus optional dot
                 // extension. Excludes pure numbers and sentence text.
                 let t = t.to_ascii_uppercase();
-                if t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') {
+                if t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+                {
                     out.push(t);
                 }
             }
@@ -361,9 +419,8 @@ pub fn detect_kind(name: &str, bytes: &[u8]) -> NodeKind {
         // length exactly (cnc_mix::create writes total = file size), so
         // text/data almost never collides. Newer MIX: leading 0, count>0.
         let index_end = 6usize.saturating_add(12 * first as usize);
-        let classic = first > 0
-            && index_end <= bytes.len()
-            && total as usize == bytes.len() - index_end;
+        let classic =
+            first > 0 && index_end <= bytes.len() && total as usize == bytes.len() - index_end;
         // Newer header: 0,0 then u16 flags, u16 count, u32 data size.
         let newer = first == 0 && bytes.len() >= 10 && {
             let flags = u16::from_le_bytes([bytes[2], bytes[3]]);
@@ -379,20 +436,15 @@ pub fn detect_kind(name: &str, bytes: &[u8]) -> NodeKind {
         // Encrypted newer archive: only the 4-byte plain probe is readable;
         // the rest (key, count/size, index) is ciphertext, so presence of the
         // encrypted flag is the only signature available to a scanner.
-        let encrypted = first == 0
-            && bytes.len() >= 4
-            && {
-                let flags = u16::from_le_bytes([bytes[2], bytes[3]]);
-                flags & 0x0002 != 0 && flags & !0x0003 == 0
-            };
+        let encrypted = first == 0 && bytes.len() >= 4 && {
+            let flags = u16::from_le_bytes([bytes[2], bytes[3]]);
+            flags & 0x0002 != 0 && flags & !0x0003 == 0
+        };
         if classic || newer || encrypted {
             return NodeKind::Archive;
         }
     }
-    if bytes.len() >= 12
-        && &bytes[0..4] == b"FORM"
-        && &bytes[8..12] == b"WVQA"
-    {
+    if bytes.len() >= 12 && &bytes[0..4] == b"FORM" && &bytes[8..12] == b"WVQA" {
         return NodeKind::Video;
     }
     if bytes.starts_with(b"VQHD") {
@@ -580,13 +632,12 @@ mod tests {
         // dummy payload with .VQA name is fine and stays synthetic.
         let vqa = b"FORM\x00\x00\x00\x04WVQA".to_vec();
         let mut pcx: Vec<u8> = vec![0u8; 128];
-    pcx[0] = 0x0A;
-    pcx[1] = 5;
-    pcx[2] = 1;
+        pcx[0] = 0x0A;
+        pcx[1] = 5;
+        pcx[2] = 1;
         let ini = ini_text().into_bytes();
 
-        let nested_entries: Vec<(String, Vec<u8>)> =
-            vec![("DEEP.SHP".into(), shp_bytes())];
+        let nested_entries: Vec<(String, Vec<u8>)> = vec![("DEEP.SHP".into(), shp_bytes())];
         let nested_path = dir.join("nested.tmp.mix");
         make_mix(&nested_path, &nested_entries);
         let nested_bytes = std::fs::read(&nested_path).unwrap();
@@ -612,15 +663,23 @@ mod tests {
         let g = scan_root(&dir, &ScanOptions::default()).unwrap();
         // Archive node.
         // Two Archive nodes: the outer file and the nested MIX entry.
-        let arch: Vec<_> = g.nodes.iter().filter(|n| n.kind == NodeKind::Archive).collect();
+        let arch: Vec<_> = g
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Archive)
+            .collect();
         assert_eq!(arch.len(), 2, "outer + nested archive: {:?}", g.stats());
         assert!(arch.iter().any(|n| n.label == "OUTER.MIX"));
         // Contains edges: 7 outer entries + 1 entry inside the nested MIX.
-        let contains = g.edges.iter().filter(|e| e.kind == EdgeKind::Contains).count();
+        let contains = g
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Contains)
+            .count();
         assert_eq!(contains, 8, "contains edges: {contains}");
         // Typed nodes: shape, audio, video, image, palette, nested archive.
         for (kind, want) in [
-            (NodeKind::Shape, 2),   // TANK1.SHP + DEEP.SHP (nested)
+            (NodeKind::Shape, 2), // TANK1.SHP + DEEP.SHP (nested)
             (NodeKind::Audio, 1),
             (NodeKind::Video, 1),
             (NodeKind::Image, 1),
@@ -637,19 +696,23 @@ mod tests {
         let dir = build_fixture();
         let g = scan_root(&dir, &ScanOptions::default()).unwrap();
         // ini key nodes for keys whose values resolved.
-        let keys: Vec<&Node> = g.nodes.iter().filter(|n| n.kind == NodeKind::IniKey).collect();
+        let keys: Vec<&Node> = g
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::IniKey)
+            .collect();
         let labels: Vec<&str> = keys.iter().map(|n| n.label.as_str()).collect();
         assert!(labels.contains(&"Sounds.intro"), "keys: {labels:?}");
         assert!(labels.contains(&"Sounds.boom"), "keys: {labels:?}");
         assert!(labels.contains(&"Sounds.tank"), "keys: {labels:?}");
         assert!(labels.contains(&"Sounds.pic"), "keys: {labels:?}");
         // Unresolvable value `yes` must not produce a key node.
-        assert!(!labels.iter().any(|l| l.contains("Free")), "keys: {labels:?}");
+        assert!(
+            !labels.iter().any(|l| l.contains("Free")),
+            "keys: {labels:?}"
+        );
         // movie -> Video edge kind; sound -> Audio edge kind.
-        let has_video_edge = g
-            .edges
-            .iter()
-            .any(|e| e.kind == EdgeKind::Video);
+        let has_video_edge = g.edges.iter().any(|e| e.kind == EdgeKind::Video);
         let has_audio_edge = g.edges.iter().any(|e| e.kind == EdgeKind::Audio);
         assert!(has_video_edge, "movie= yields Video edge");
         assert!(has_audio_edge, "sound= yields Audio edge");
@@ -687,7 +750,10 @@ mod tests {
         assert_eq!(nested_arch.len(), 1, "nested archive entry node");
         let nid = nested_arch[0].id;
         let kids: Vec<&Node> = g.neighbors(nid).map(|(_, n)| n).collect();
-        assert!(kids.iter().any(|n| n.kind == NodeKind::Shape), "nested shape found");
+        assert!(
+            kids.iter().any(|n| n.kind == NodeKind::Shape),
+            "nested shape found"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -749,6 +815,68 @@ mod tests {
         for e in &sg.edges {
             assert!(sg.node(e.from).is_some() && sg.node(e.to).is_some());
         }
+    }
+
+    #[test]
+    fn adjacency_and_subgraph_cycle() {
+        let mut g = Graph::default();
+        let a = g.add_node("A", NodeKind::Archive, "");
+        let b = g.add_node("B", NodeKind::Entry, "");
+        let c = g.add_node("C", NodeKind::Entry, "");
+        let d = g.add_node("D", NodeKind::Entry, "");
+        let s = g.add_node("S", NodeKind::Entry, "");
+        g.add_edge(a, b, EdgeKind::Contains, "ab");
+        g.add_edge(b, c, EdgeKind::Contains, "bc");
+        g.add_edge(c, a, EdgeKind::Contains, "ca");
+        g.add_edge(c, d, EdgeKind::Contains, "cd");
+        g.add_edge(s, s, EdgeKind::References, "self");
+
+        let adj = g.adjacency();
+        let out_a: Vec<(NodeId, bool)> = adj[&a].iter().map(|x| (x.far, x.outgoing)).collect();
+        assert_eq!(out_a, vec![(b, true), (c, false)], "A: out to B, in from C");
+        let self_adj = &adj[&s];
+        assert_eq!(self_adj.len(), 2, "self-loop yields out+in entries");
+        assert!(self_adj.iter().any(|x| x.outgoing && x.far == s));
+        assert!(self_adj.iter().any(|x| !x.outgoing && x.far == s));
+        assert!(adj[&d].iter().any(|x| !x.outgoing && x.far == c));
+
+        let labels = |sg: &Graph| -> Vec<String> {
+            let mut v: Vec<String> = sg.nodes.iter().map(|n| n.label.clone()).collect();
+            v.sort();
+            v
+        };
+        let sg0 = g.subgraph(&[a], 0);
+        assert_eq!(labels(&sg0), vec!["A".to_string()]);
+        assert_eq!(sg0.edges.len(), 0);
+        let sg1 = g.subgraph(&[a], 1);
+        assert_eq!(
+            labels(&sg1),
+            vec!["A".to_string(), "B".to_string(), "C".to_string()],
+            "cycle neighbours within 1 hop"
+        );
+        assert_eq!(sg1.edges.len(), 3, "all cycle edges kept");
+        let sg2 = g.subgraph(&[a], 2);
+        assert_eq!(
+            labels(&sg2),
+            vec![
+                "A".to_string(),
+                "B".to_string(),
+                "C".to_string(),
+                "D".to_string()
+            ]
+        );
+        assert_eq!(sg2.edges.len(), 4);
+        // Depth beyond graph size terminates on the cycle.
+        let sg9 = g.subgraph(&[a], 9);
+        assert_eq!(
+            labels(&sg9),
+            vec![
+                "A".to_string(),
+                "B".to_string(),
+                "C".to_string(),
+                "D".to_string()
+            ]
+        );
     }
 
     #[test]
@@ -885,7 +1013,11 @@ mod tests {
         let dir = build_fixture();
         let g = scan_root(&dir, &ScanOptions::default()).unwrap();
         // Single palette in fixture -> palette edges to shapes.
-        let pal_edges = g.edges.iter().filter(|e| e.kind == EdgeKind::Palette).count();
+        let pal_edges = g
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Palette)
+            .count();
         assert!(pal_edges > 0, "palette edges present: {pal_edges}");
         let _ = std::fs::remove_dir_all(&dir);
     }

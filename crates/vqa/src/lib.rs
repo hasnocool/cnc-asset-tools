@@ -177,7 +177,7 @@ impl VqaState {
         let partial_count = header[13].max(1) as i32;
         // Palette entries are 6-bit in v1/v2; colours bytes 14..16 are not
         // needed beyond the version check.
-        let vectors = if vec_h == 4 { 0x10000 } else { 0x1000 };
+        let vectors = if vec_h == 4 { MAX_VECTORS } else { 0x1000 };
         let entry = 4 * vec_h;
         let mut codebook = vec![0u8; vectors * entry];
         let solid_base = if vec_h == 4 { 0xFF00 } else { 0xF00 };
@@ -206,10 +206,6 @@ impl VqaState {
             fps,
             total_pixels: 0,
         })
-    }
-
-    fn palette_or_ramp(&self) -> Option<[u8; 768]> {
-        self.palette
     }
 
     /// Process one frame-group's chunks (the body of a VQFR, or the v1
@@ -418,7 +414,7 @@ pub fn decode_vqa(bytes: &[u8]) -> Result<Vqa, VqaError> {
     if frames.is_empty() {
         return Err(VqaError::Truncated);
     }
-    let palette = state.palette_or_ramp();
+    let palette = state.palette;
     let animation = Animation {
         width: state.width as u32,
         height: state.height as u32,
@@ -780,9 +776,6 @@ fn xor_delta(src: &[u8], dest: &mut [u8]) -> Result<(), VqaError> {
     }
     Ok(())
 }
-
-// Unused but kept for the documented vector bound.
-const _: usize = MAX_VECTORS;
 
 #[cfg(test)]
 mod tests {

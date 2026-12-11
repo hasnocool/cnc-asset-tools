@@ -5,8 +5,6 @@
 # Rust
 /target/
 **/target/
-Cargo.lock
-**/Cargo.lock
 *.rs.bk
 # Python
 __pycache__/

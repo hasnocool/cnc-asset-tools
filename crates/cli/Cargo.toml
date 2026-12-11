@@ -3,6 +3,7 @@ name = "cnc-asset-tools"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "CLI for MIX archives, SHP shapes, AUD audio, VQA/WSA video, PCX/TGA images, install discovery"
 
 [[bin]]

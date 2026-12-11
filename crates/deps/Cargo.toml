@@ -3,6 +3,7 @@ name = "cnc-deps"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "Asset mapping/dependency graph for C&C Remastered: MIX containment, INI references, palettes, audio, video"
 
 [dependencies]

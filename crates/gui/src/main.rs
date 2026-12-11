@@ -21,10 +21,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey, PhysicalKey, KeyCode};
 use winit::window::{Window, WindowId};
 
-use content::{AssetKind, Content, ListEntry, LoadError};
-use render::{
-    draw_list, draw_preview, draw_status, fit_size, normalize_font_scale, Canvas, Layout, ROW_H, COLOR_TEXT, COLOR_WARN,
-};
+use content::{AssetKind, Content, ListEntry};
+use render::{draw_list, draw_preview, draw_status, normalize_font_scale, Canvas, Layout};
 
 const SHAPE_FPS: f64 = 10.0;
 
@@ -98,11 +96,7 @@ impl Viewer {
                     self.content = None;
                     self.open_path = Some(path.to_path_buf());
                     self.hint_names.clear();
-                    self.status = format!(
-                        "{}: {} assets — Up/Down select, Enter preview, q quit",
-                        path.display(),
-                        n
-                    );
+                    self.status = format_open_status(path, n, false);
                 }
                 Err(e) => {
                     self.status = format!("scan failed: {e}");
@@ -131,11 +125,7 @@ impl Viewer {
                     self.content = None;
                     self.open_path = Some(path.to_path_buf());
                     self.hint_names = names;
-                    self.status = format!(
-                        "MIX {}: {} entries — Up/Down select, Enter preview, q quit",
-                        path.display(),
-                        n
-                    );
+                    self.status = format_open_status(path, n, true);
                 }
                 Err(e) => {
                     self.status = format!("MIX open failed: {e}");
@@ -637,6 +627,19 @@ fn format_search_status(query: &str, matches: &[usize], selected: usize) -> Stri
     } else {
         let pos = matches.iter().position(|m| *m == selected).map(|p| p + 1).unwrap_or(0);
         format!("/{query}: {pos}/{} matches", matches.len())
+    }
+}
+
+/// Status after opening a directory scan or MIX archive (GUI-07). Zero
+/// assets get a plain explanation instead of a misleading count; the
+/// (empty) list still shows.
+fn format_open_status(path: &Path, n: usize, is_mix: bool) -> String {
+    if n == 0 {
+        format!("no known assets in {}", path.display())
+    } else if is_mix {
+        format!("MIX {}: {} entries — Up/Down select, Enter preview, q quit", path.display(), n)
+    } else {
+        format!("{}: {} assets — Up/Down select, Enter preview, q quit", path.display(), n)
     }
 }
 
@@ -1364,17 +1367,17 @@ mod tests {
     #[test]
     fn list_row_at_maps_y_to_row() {
         let layout = Layout::new(1024, 640);
-        // Rows start at list_y + 2, each ROW_H tall (see draw_list).
+        // Rows start at list_y + 2, each layout.row_h tall (see draw_list).
         let y0 = (layout.list_y + 2) as f64;
         assert_eq!(list_row_at(&layout, 0, 10.0, y0, 10), Some(0));
-        assert_eq!(list_row_at(&layout, 0, 10.0, y0 + ROW_H as f64 - 0.1, 10), Some(0));
-        assert_eq!(list_row_at(&layout, 0, 10.0, y0 + ROW_H as f64, 10), Some(1));
+        assert_eq!(list_row_at(&layout, 0, 10.0, y0 + layout.row_h as f64 - 0.1, 10), Some(0));
+        assert_eq!(list_row_at(&layout, 0, 10.0, y0 + layout.row_h as f64, 10), Some(1));
         assert_eq!(list_row_at(&layout, 5, 10.0, y0, 10), Some(5));
         // Above first row, right of list panel, past last entry, below viewport.
         assert_eq!(list_row_at(&layout, 0, 10.0, y0 - 0.1, 10), None);
         assert_eq!(list_row_at(&layout, 0, layout.list_w as f64, y0, 10), None);
-        assert_eq!(list_row_at(&layout, 0, 10.0, y0 + 3.0 * ROW_H as f64, 3), None);
-        let below = y0 + layout.list_h_rows as f64 * ROW_H as f64;
+        assert_eq!(list_row_at(&layout, 0, 10.0, y0 + 3.0 * layout.row_h as f64, 3), None);
+        let below = y0 + layout.list_h_rows as f64 * layout.row_h as f64;
         assert_eq!(list_row_at(&layout, 0, 10.0, below, 1000), None);
         assert_eq!(list_row_at(&layout, 0, 10.0, y0, 0), None);
     }
@@ -1421,7 +1424,7 @@ mod tests {
         write_shp(&dir.join("b.shp"), 1);
         write_shp(&dir.join("c.shp"), 1);
         let layout = Layout::new(1024, 640);
-        let row_y = |vi: usize| (layout.list_y + 2 + vi as i64 * ROW_H) as f64 + 1.0;
+        let row_y = |vi: usize| (layout.list_y + 2 + vi as i64 * layout.row_h) as f64 + 1.0;
         let mut v = Viewer::new(None);
         v.open(&dir);
         assert_eq!(v.entries.len(), 3);
@@ -1515,6 +1518,20 @@ mod tests {
         assert_eq!(next_search_match(&[0, 2], 2), Some(0));
         assert_eq!(format_search_status("alpha", &[0, 2], 2), "/alpha: 2/2 matches");
         assert_eq!(format_search_status("zzz", &[], 0), "no match for 'zzz'");
+    }
+
+    #[test]
+    fn open_status_zero_assets_and_counts() {
+        assert_eq!(format_open_status(Path::new("/tmp/empty"), 0, false), "no known assets in /tmp/empty");
+        assert_eq!(format_open_status(Path::new("/tmp/empty.mix"), 0, true), "no known assets in /tmp/empty.mix");
+        assert_eq!(
+            format_open_status(Path::new("/tmp/dir"), 3, false),
+            "/tmp/dir: 3 assets — Up/Down select, Enter preview, q quit"
+        );
+        assert_eq!(
+            format_open_status(Path::new("/tmp/a.mix"), 2, true),
+            "MIX /tmp/a.mix: 2 entries — Up/Down select, Enter preview, q quit"
+        );
     }
 
     #[test]
