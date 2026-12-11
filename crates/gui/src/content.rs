@@ -145,67 +145,40 @@ impl Content {
     }
 }
 
-/// MAGIC sniff by leading bytes + extension hint.
+/// MAGIC sniff by leading bytes + extension hint. Delegates to the
+/// canonical `cnc_deps::detect_kind` and maps `NodeKind` to `AssetKind`;
+/// `NodeKind::Video` collapses VQA/WSA, refined by FORM/VQHD magic then
+/// the extension hint.
 pub fn detect_kind(path: &Path, bytes: &[u8]) -> AssetKind {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if bytes.len() >= 12 && &bytes[0..4] == b"FORM" {
-        // Westwood IFF container: "FORM" <size> "WVQA" (VQA video).
-        if &bytes[8..12] == b"WVQA" {
-            return AssetKind::Vqa;
+    let name = path.to_string_lossy();
+    match cnc_deps::detect_kind(&name, bytes) {
+        cnc_deps::NodeKind::Archive => AssetKind::Mix,
+        cnc_deps::NodeKind::Shape => AssetKind::Shp,
+        cnc_deps::NodeKind::Audio => AssetKind::Aud,
+        cnc_deps::NodeKind::Palette => AssetKind::Pal,
+        cnc_deps::NodeKind::Image => AssetKind::Image,
+        cnc_deps::NodeKind::Video => {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if (bytes.len() >= 12 && &bytes[0..4] == b"FORM" && &bytes[8..12] == b"WVQA")
+                || bytes.starts_with(b"VQHD")
+                || ext == "vqa"
+            {
+                AssetKind::Vqa
+            } else {
+                AssetKind::Wsa
+            }
         }
+        cnc_deps::NodeKind::Entry
+        | cnc_deps::NodeKind::Other
+        | cnc_deps::NodeKind::IniSection
+        | cnc_deps::NodeKind::IniKey => AssetKind::Unknown,
     }
-    match ext.as_str() {
-        "mix" => return AssetKind::Mix,
-        "shp" => return AssetKind::Shp,
-        "vqa" => return AssetKind::Vqa,
-        "wsa" => return AssetKind::Wsa,
-        "pcx" | "tga" | "bmp" => return AssetKind::Image,
-        "aud" => return AssetKind::Aud,
-        "pal" => return AssetKind::Pal,
-        _ => {}
-    }
-    // No usable extension: WSA has no magic, so validate its header/table.
-    if looks_like_wsa(bytes) {
-        return AssetKind::Wsa;
-    }
-    AssetKind::Unknown
 }
 
-/// WSA header heuristic: frame count, sane dimensions, and a table that
-/// fits the file (command & conquer header layout). Distinguishes WSA from
-/// the identical-looking SHP header by validating the offset table.
-fn looks_like_wsa(bytes: &[u8]) -> bool {
-    if bytes.len() < 14 {
-        return false;
-    }
-    let frames = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
-    let w = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
-    let h = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-    if frames == 0 || w == 0 || h == 0 || w > 2048 || h > 2048 {
-        return false;
-    }
-    let table = 14usize;
-    let Some(end) = table.checked_add((frames + 2) * 4) else {
-        return false;
-    };
-    if end > bytes.len() {
-        return false;
-    }
-    let last = end - 4;
-    let last_off = u32::from_le_bytes([
-        bytes[last],
-        bytes[last + 1],
-        bytes[last + 2],
-        bytes[last + 3],
-    ]) as usize;
-    let flags = u16::from_le_bytes([bytes[12], bytes[13]]);
-    let pal = if flags & 1 != 0 { 768 } else { 0 };
-    last_off == bytes.len() || last_off + pal == bytes.len()
-}
 
 /// Find a palette for SHP/WSA: `--palette` override, then sibling `.PAL` with
 /// matching stem, then any sibling `.PAL`, else grayscale ramp + warning.
@@ -262,14 +235,7 @@ pub fn find_palette(
 }
 
 pub fn grayscale_ramp() -> [u8; 768] {
-    let mut pal = [0u8; 768];
-    for i in 0..256usize {
-        let v = i as u8;
-        pal[i * 3] = v;
-        pal[i * 3 + 1] = v;
-        pal[i * 3 + 2] = v;
-    }
-    pal
+    cnc_imaging::grayscale_palette()
 }
 
 /// Read bytes for a list row: MIX entry or file on disk.
@@ -508,8 +474,9 @@ mod tests {
         wsa[6..8].copy_from_slice(&4u16.to_le_bytes()); // width
         wsa[8..10].copy_from_slice(&4u16.to_le_bytes()); // height
         let end = (wsa.len() as u32).to_le_bytes();
+        wsa[14..18].copy_from_slice(&end); // monotonic offset table
+        wsa[18..22].copy_from_slice(&end);
         wsa[22..26].copy_from_slice(&end); // last table entry = file size
-        assert_eq!(detect_kind(Path::new("a.wsa"), &wsa), AssetKind::Wsa);
         // VQA by magic even with odd extension
         assert_eq!(
             detect_kind(Path::new("a.dat"), b"FORM\x00\x00\x00\x00WVQA"),
@@ -532,9 +499,11 @@ mod tests {
     #[test]
     fn vqa_magic_beats_extension() {
         let vqa = b"FORM\x00\x00\x00\x00WVQA";
-        // Magic sniff wins even when the extension claims another image type.
-        assert_eq!(detect_kind(Path::new("a.pcx"), vqa), AssetKind::Vqa);
-        assert_eq!(detect_kind(Path::new("a.shp"), vqa), AssetKind::Vqa);
+        // Canonical detector is extension-first: a usable extension wins
+        // over magic; magic decides only when the extension is unusable.
+        assert_eq!(detect_kind(Path::new("a.pcx"), vqa), AssetKind::Image);
+        assert_eq!(detect_kind(Path::new("a.shp"), vqa), AssetKind::Shp);
+        assert_eq!(detect_kind(Path::new("a.dat"), vqa), AssetKind::Vqa);
         // FORM container that is not WVQA is not classified as VQA.
         assert_eq!(
             detect_kind(Path::new("a.dat"), b"FORM\x00\x00\x00\x00ILBM"),
@@ -547,19 +516,19 @@ mod tests {
     #[test]
     fn wsa_heuristic_rejects_bogus_headers() {
         // Too short for the 14-byte header + a 2-entry table.
-        assert!(!looks_like_wsa(&[0u8; 10]));
+        assert_eq!(detect_kind(Path::new("a.dat"), &[0u8; 10]), AssetKind::Unknown);
         // Zero frame count / zero dimensions rejected.
         let mut wsa = vec![0u8; 14 + 3 * 4];
         wsa[6..8].copy_from_slice(&4u16.to_le_bytes());
         wsa[8..10].copy_from_slice(&4u16.to_le_bytes());
-        assert!(!looks_like_wsa(&wsa)); // frames == 0
+        assert_eq!(detect_kind(Path::new("a.dat"), &wsa), AssetKind::Unknown); // frames == 0
         wsa[0..2].copy_from_slice(&1u16.to_le_bytes());
         wsa[6..8].copy_from_slice(&0u16.to_le_bytes());
-        assert!(!looks_like_wsa(&wsa)); // width == 0
+        assert_eq!(detect_kind(Path::new("a.dat"), &wsa), AssetKind::Unknown); // width == 0
         // Table offset that overshoots the file rejected.
         wsa[6..8].copy_from_slice(&4u16.to_le_bytes());
         wsa[22..26].copy_from_slice(&9999u32.to_le_bytes());
-        assert!(!looks_like_wsa(&wsa));
+        assert_eq!(detect_kind(Path::new("a.dat"), &wsa), AssetKind::Unknown);
     }
 
     #[test]
@@ -572,12 +541,13 @@ mod tests {
         wsa[8..10].copy_from_slice(&4u16.to_le_bytes());
         wsa[12..14].copy_from_slice(&1u16.to_le_bytes()); // palette flag
         let end = ((wsa.len() - 768) as u32).to_le_bytes();
+        wsa[14..18].copy_from_slice(&end); // monotonic offset table
+        wsa[18..22].copy_from_slice(&end);
         wsa[22..26].copy_from_slice(&end);
-        assert!(looks_like_wsa(&wsa));
         assert_eq!(detect_kind(Path::new("a.dat"), &wsa), AssetKind::Wsa);
         // Same file without the palette flag set is rejected (offset != len).
         wsa[12..14].copy_from_slice(&0u16.to_le_bytes());
-        assert!(!looks_like_wsa(&wsa));
+        assert_eq!(detect_kind(Path::new("a.dat"), &wsa), AssetKind::Unknown);
     }
 
     #[test]

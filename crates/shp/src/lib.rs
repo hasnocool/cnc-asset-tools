@@ -34,6 +34,22 @@ impl std::fmt::Display for ShpError {
 
 impl std::error::Error for ShpError {}
 
+/// Total decoded-pixel budget across all frames (256M pixels). Per-frame
+/// pixels are capped separately at 16M; this bounds whole-animation memory.
+pub const MAX_TOTAL_PIXELS: u64 = 268_435_456;
+
+fn check_total_budget(frames: usize, pixels: usize) -> Result<(), ShpError> {
+    let total = (frames as u64).checked_mul(pixels as u64).ok_or_else(|| {
+        ShpError::Unsupported("total decoded pixels overflow".into())
+    })?;
+    if total > MAX_TOTAL_PIXELS {
+        return Err(ShpError::Unsupported(format!(
+            "total decoded {total} pixels exceeds {MAX_TOTAL_PIXELS}"
+        )));
+    }
+    Ok(())
+}
+
 pub struct Shape {
     pub width: u16,
     pub height: u16,
@@ -108,6 +124,7 @@ pub fn decode(bytes: &[u8]) -> Result<Shape, ShpError> {
             width, height
         )));
     }
+    check_total_budget(frames, pixels)?;
     let mut out_frames: Vec<Option<Vec<u8>>> = vec![None; frames];
     let mut lcw_offsets: Vec<(usize, usize)> = Vec::new(); // (data offset, frame index)
 
@@ -491,5 +508,27 @@ mod tests {
         assert_eq!((shape.width, shape.height), (2, 2));
         assert_eq!(shape.frame_count(), 1);
         assert_eq!(shape.frames[0].indices, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn total_budget_helper_bounds() {
+        assert!(check_total_budget(16, 16_000_000).is_ok());
+        assert!(matches!(
+            check_total_budget(17, 16_000_000),
+            Err(ShpError::Unsupported(_))
+        ));
+        assert!(check_total_budget(2, 16).is_ok());
+    }
+
+    #[test]
+    fn many_large_frames_rejected_without_decoding() {
+        // 17 frames x 16M pixels = 272M > 256M budget. Header+table only;
+        // rejection must happen before any frame payload is decoded.
+        let frames = 17u16;
+        let mut shp = vec![0u8; 14 + (frames as usize + 2) * 8];
+        shp[0..2].copy_from_slice(&frames.to_le_bytes());
+        shp[6..8].copy_from_slice(&4000u16.to_le_bytes());
+        shp[8..10].copy_from_slice(&4000u16.to_le_bytes());
+        assert!(matches!(decode(&shp), Err(ShpError::Unsupported(_))));
     }
 }

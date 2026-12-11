@@ -19,6 +19,9 @@ Extracted game assets live outside this repo; tools operate on any path.
 | cnc-asset-tools (bin `cncassets`) | crates/cli | mix+cli lane |
 | cnc-aud | crates/aud | aud lane |
 | cnc-vqa | crates/vqa | vqa lane |
+| cnc-lcw-decode | crates/lcw | bounds-checked LCW (Format80) decoder used by shp/vqa |
+| cnc-tileset | crates/tileset | TD/RA terrain tileset decode + render |
+| cncviewer (bin) | crates/gui | asset viewer GUI (`cncviewer`) |
 
 ## Frozen cross-crate API (implement exactly; callers are written against this)
 
@@ -52,7 +55,7 @@ TGA: uncompressed + RLE, types 1/2/3, 8-bit paletted / 24-bit BGR / 32-bit BGRA,
 ### cnc-shp (`src/lib.rs`)
 ```rust
 pub struct Shape { pub width: u16, pub height: u16, pub frames: Vec<ShapeFrame> }
-pub struct ShapeFrame { pub remap: Option<[u8; 256]>, pub indices: Vec<u8> } // len = w*h
+pub struct ShapeFrame { pub remap: Option<[u8; 256]>, pub indices: Vec<u8> } // len = w*h; remap always None currently (kept for API compatibility; TD/RA files carry no per-frame remap table)
 
 pub fn decode(bytes: &[u8]) -> Result<Shape, ShpError>;
 impl Shape {
@@ -60,7 +63,7 @@ impl Shape {
     pub fn render(&self, frame: usize, palette: &[u8; 768]) -> Image; // transparent index 0 via remap-aware lookup
 }
 ```
-Decode TD and RA SHP: detect layout (RA: 8-byte header + u16 offsets; TD: 8-byte header + u32 offsets / v1 variants), LCW frames via `cnc_lcw::uncompress`, uncompressed frames, optional per-frame 256-byte remap table (16-bit compression field: bit 0x0100 = remap present; 0x0000 = LCW; 0x0002/0x0200 handled per known spec — validate against file sizes, reject unknown with named error). Render applies remap to index, transparent index 0.
+Decode TD/RA SHP (implemented layout): 14-byte header — `u16 frames`, `u16 x`, `u16 y`, `u16 width`, `u16 height`, `u16 delta_size`, `u16 flags` — then a `frames + 2` entry table of 8-byte rows: `u24 data_offset`, `u8 data_format`, `u24 reference`, `u8 reference_format`. Frame formats: `0x80` LCW, `0x40` XOR base (LCW XOR delta applied to the LCW frame at the row's reference offset), `0x20` XOR chain (delta applied to the previous frame); unknown formats return a named `ShpError::Unsupported`. The optional embedded palette (flag bit) is skipped, as the games do. Render: index 0 transparent, no remap applied (`ShapeFrame.remap` is always `None`).
 Tests: build synthetic SHP (LCW-compressed tiny frame via known LCW stream or uncompressed path) and assert dimensions/indices/render.
 
 ### cnc-mix (`src/lib.rs`)
@@ -74,14 +77,14 @@ impl MixArchive {
     pub fn find_name(&self, name: &str) -> Option<u32>;
     pub fn read_by_name(&self, name: &str) -> Option<&[u8]>;
 }
-pub fn create(path: &std::path::Path, entries: &[(String, Vec<u8>)]) -> std::io::Result<()>; // classic header u16 count, u32 size; ids via crc_name
+pub fn create(path: &std::path::Path, entries: &[(String, Vec<u8>)]) -> std::io::Result<()>; // classic header u16 count, u32 data-section size; ids via crc_name
 pub fn crc_name(name: &str) -> u32;   // Red Alert mixfile ID algorithm (CRC-32/Mix, uppercase, case-insensitive)
 pub fn discover_install() -> Option<std::path::PathBuf>; // env CNC_STEAM_DATA first; else parse ~/.steam/steam/steamapps/libraryfolders.vdf for CnCRemastered
 pub fn mixes_in(dir: &std::path::Path) -> Vec<std::path::PathBuf>; // *.MIX, case-insensitive, sorted
 pub enum MixError { ... }
 ```
-`open` should work without `cnc_mixfile::MixFile` reading through the C-style FileObject if that path is fragile: wrap `MixFile::open(path.to_str())` then copy entries/data; if `is_available()` false, fall back to a native parser implemented here against the same spec (6-byte header, 12-byte entries, optional digest/Blowfish-encrypted index pass-through: if encrypted and no key, return `MixError::Encrypted`).
-`create`: name→crc id; file offsets 6+12*n; order preserved; file size field = total size.
+`open` parses classic (6-byte) and newer (10-byte, digest/encrypted flags) headers natively. Encrypted newer indexes are decrypted with the game's RSA key plus the vendored `cnc_pkstraw`/`cnc_blwstraw` wire code (see `crates/mix/src/lib.rs` module doc); a trailing SHA-1 digest, when flagged, is stripped. `MixError::Encrypted` is returned only when the key exchange itself fails.
+`create`: name→crc id; file offsets 6+12*n; order preserved; header size field = data-section size (sum of entry sizes, not total file size).
 
 ### cnc-aud (`src/lib.rs`)
 ```rust
@@ -91,8 +94,8 @@ pub fn wav_bytes(audio: &Audio) -> Vec<u8>;               // 16-bit PCM WAV
 pub fn write_wav(path: &std::path::Path, audio: &Audio) -> std::io::Result<()>;
 pub mod ima { pub fn decode_blocks(data: &[u8], block_align: usize, channels: usize) -> Vec<i16>; }
 ```
-AUD: Westwood header `u16 format-tag`/`u16 sample_rate`/`u32 size`/`u32 flags` (verify against known spec), compression flags 0=PCM, 1=Westwood 4-bit ADPCM, 2=3-bit, 3=2-bit, 99=IMA ADPCM (verify). Decode all four ADPCM variants + PCM.
-`ima::decode_blocks`: IMA ADPCM with 4-byte block header (u16 predictor/sample, u8 index, u8 reserved) — used by VQA SND2.
+AUD: Westwood header `u16 sample_rate`/`i32 data_size`/`i32 output_size`/`u8 flags` (bit 0 stereo, bit 1 16-bit)/`u8 codec`, followed by chunks of `u16 compressed_size`/`u16 output_size`/`u32 0xDEAF` magic + payload. Codecs: 0=PCM, 1=Westwood delta ADPCM (2-bit and 4-bit runs folded into codec 1; there are no separate codec ids 2/3), 99=IMA ADPCM. Other codec ids return `AudError::UnsupportedCompression`.
+`ima::decode_blocks`: raw IMA ADPCM nibble stream (low nibble first); `block_align` is accepted for API compatibility and ignored — Westwood streams have no per-block headers, and predictor/step state persists across the whole stream.
 Tests: PCM roundtrip, each ADPCM variant on a synthetic block, WAV header assertions.
 
 ### cnc-vqa (`src/lib.rs`)
@@ -127,7 +130,7 @@ cncassets wsa decode <file> [--palette <pal>] <outdir>
 cncassets img info <file>
 cncassets img convert <in> <out.{png,tga,bmp,ppm}>
 ```
-Exit 1 with message on error, 0 on success. `extract` writes `<id:08X>.bin` unless `--name` resolves a crc id (then `<NAME>.<ext>` unknown ext: `.bin`). `shp render` default palette: `--palette` required unless file embeds one; if absent, use grayscale ramp (documented).
+Exit 0 on success, 1 on runtime error, 2 on usage error (unified across `cncassets`/`cncdeps`/`cncdepview`; errors print `cncassets: {msg}` on stderr). `extract` writes `<id:08X>.bin` unless `--name` resolves a crc id (then `<NAME>.<ext>` unknown ext: `.bin`). `shp render` default palette: `--palette` required unless file embeds one; if absent, use grayscale ramp (documented).
 `--json` prints machine-readable discovery paths.
 
 ## Verification
@@ -188,11 +191,11 @@ cncdeps tree <graph.json> <root> [--depth N]
 cncdeps dot <graph.json> [--edge contains|references|palette|audio|video|remap] [--out file]
 cncdeps mermaid <graph.json> [--edge K] [--out file]
 ```
-`scan` prints stats + node/edge counts; `--out` writes JSON. Exit 1 on error.
+`scan` prints stats + node/edge counts; `--out` writes JSON. Exit 0 success, 1 runtime error, 2 usage error.
 
 ## cncdepview GUI (`crates/depgui/src/main.rs`)
 winit 0.30 + softbuffer 0.4. Args: `cncdepview [graph.json | asset-root]`; if root given, scan with defaults in background thread? (scan can take seconds; do it synchronously before window with a terminal progress line; window then opens).
-Interaction: pan (arrows/WASD or mouse drag), zoom (±), click node select, `f` toggle focus-neighborhood (selected + 1 hop), `t` tree layout vs `g` force layout, `k` cycle edge-kind filter, `/` search text (type + Enter), `s` save screenshot PNG? (skip if no imaging dep; screenshot not required), `q` quit, left-click drag. Header line: counts, selected node label/kind/detail. Kind colors distinct; legend line. Cycle-safe rendering; nodes positioned via simple deterministic algorithm (BFS layers from roots for tree; spring relaxation a few hundred iterations for force, seeded positions). Render text labels only for nodes near cursor/selected + archives (perf).
+Interaction: pan (arrows/WASD or mouse drag), zoom (±), click node select, `f` toggle focus-neighborhood (selected + 1 hop), `t` tree layout vs `g` force layout, `k`/`K` cycle edge-kind filter (forward/reverse), `j` cycle node-kind filter, `/` search (type query; Enter jumps to the next match and stays in search — repeated Enter cycles matches with wrap-around; case-insensitive substring match on node labels only; status shows `{k}/{n} matches`; Esc cancels search), `h` toggle legend, `x` export current still to `cncdepview_preview.png`, `q` quit, left-click drag. Header line: counts, selected node label/kind/detail. Kind colors distinct; legend line. Cycle-safe rendering; nodes positioned via simple deterministic algorithm (BFS layers from roots for tree; spring relaxation a few hundred iterations for force, seeded positions). Render text labels only for nodes near cursor/selected + archives (perf).
 ```
 ## Wave-2 verification
 - `cargo test -p cnc-deps` (synthetic INI + MIX fixtures: containment + reference edges, crc name match, JSON roundtrip, subgraph/tree cycle safety).

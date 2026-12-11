@@ -1,0 +1,9 @@
+[package]
+name = "cnc_support"
+version = "0.1.0"
+edition = "2021"
+description = "Small runtime helpers shared by the cpp2rust-translated CnC modules"
+license = "GPL-3.0-or-later"
+
+[lib]
+path = "src/lib.rs"

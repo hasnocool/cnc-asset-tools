@@ -3,8 +3,11 @@
 //! Loads a `cncdeps` graph JSON (or scans an asset directory), lays it out
 //! (BFS layers or a seeded spring relaxation), and renders it with
 //! winit + softbuffer. Keyboard: arrows/WASD pan, +/- zoom, click select,
-//! `f` focus one-hop neighbourhood, `t` layered, `g` spring, `k` cycle edge
-//! filter, `/` search, `h` legend, `q` quit, `r` reset view.
+//! `f` focus one-hop neighbourhood, `t` layered, `g` spring, `k`/`K` cycle
+//! edge filter (forward/reverse), `j` cycle node-kind filter, `/` search,
+//! `h` legend, `q` quit, `r` reset view. Letter bindings are
+//! case-insensitive except `K` (Shift+K reverse). Esc clears
+//! search/preview/log first, then quits.
 mod font;
 mod logging;
 mod preview;
@@ -58,6 +61,7 @@ struct View {
     focus: bool,
     layout: LayoutKind,
     filter: Option<EdgeKind>,
+    kind_filter: Option<NodeKind>,
     query: String,
     searching: bool,
     show_legend: bool,
@@ -152,6 +156,7 @@ impl View {
             focus: false,
             layout: LayoutKind::Layered,
             filter: None,
+            kind_filter: None,
             query: String::new(),
             searching: false,
             show_legend: true,
@@ -641,6 +646,32 @@ impl View {
         None
     }
 
+    fn kind_matches(&self, i: usize) -> bool {
+        self.kind_filter
+            .map(|k| self.graph.nodes[i].kind == k)
+            .unwrap_or(true)
+    }
+
+    /// Single Esc handling site (DEP-07): clear search, then preview,
+    /// then log panel; only when nothing is left to clear, quit.
+    /// Returns true when the caller should quit.
+    fn handle_escape(&mut self) -> bool {
+        if self.searching {
+            self.searching = false;
+            self.query.clear();
+            false
+        } else if self.preview.is_some() {
+            self.preview = None;
+            self.log.info("preview cleared (Esc)");
+            false
+        } else if self.log.visible {
+            self.log.visible = false;
+            false
+        } else {
+            true
+        }
+    }
+
     fn search_next(&mut self) {
         if self.query.is_empty() {
             return;
@@ -670,7 +701,7 @@ impl View {
 fn node_color(kind: NodeKind) -> u32 {
     match kind {
         NodeKind::Archive => 0x00_89_7BFF,
-        NodeKind::Entry => 0x00_6E_7688,
+        NodeKind::Entry => 0x00_7E_889C,
         NodeKind::IniSection => 0x00_9C_8CFF,
         NodeKind::IniKey => 0x00_B0_7CFF,
         NodeKind::Image => 0x00_2E_CC_71,
@@ -684,7 +715,7 @@ fn node_color(kind: NodeKind) -> u32 {
 
 fn edge_color(kind: EdgeKind) -> u32 {
     match kind {
-        EdgeKind::Contains => 0x00_55_55_66,
+        EdgeKind::Contains => 0x00_9A_9AB8,
         EdgeKind::References => 0x00_8A_8AA0,
         EdgeKind::Palette => 0x00_FF_E0_6C,
         EdgeKind::Audio => 0x00_FF_B8_6C,
@@ -702,6 +733,127 @@ fn edge_name(kind: EdgeKind) -> &'static str {
         EdgeKind::Video => "video",
         EdgeKind::Remap => "remap",
     }
+}
+
+const NODE_KINDS: [NodeKind; 10] = [
+    NodeKind::Archive,
+    NodeKind::Entry,
+    NodeKind::IniSection,
+    NodeKind::IniKey,
+    NodeKind::Image,
+    NodeKind::Shape,
+    NodeKind::Audio,
+    NodeKind::Video,
+    NodeKind::Palette,
+    NodeKind::Other,
+];
+
+const EDGE_KINDS: [EdgeKind; 6] = [
+    EdgeKind::Contains,
+    EdgeKind::References,
+    EdgeKind::Palette,
+    EdgeKind::Audio,
+    EdgeKind::Video,
+    EdgeKind::Remap,
+];
+
+/// Background colour (`Canvas::new` fill), for contrast checks.
+const BG_COLOR: u32 = 0x00_10_1018;
+
+fn srgb_luminance(c: u32) -> f64 {
+    let lin = |v: u32| {
+        let s = v as f64 / 255.0;
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin((c >> 16) & 0xFF) + 0.7152 * lin((c >> 8) & 0xFF) + 0.0722 * lin(c & 0xFF)
+}
+
+/// WCAG contrast ratio between two colours (1.0..=21.0).
+fn contrast_ratio(a: u32, b: u32) -> f64 {
+    let (la, lb) = (srgb_luminance(a), srgb_luminance(b));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Black or white, whichever contrasts more against `bg`.
+fn label_color_for(bg: u32) -> u32 {
+    if contrast_ratio(0x00_00_0000, bg) >= contrast_ratio(0x00_FF_FFFF, bg) {
+        0x00_00_0000
+    } else {
+        0x00_FF_FFFF
+    }
+}
+
+/// Blend a node colour 70% toward the background (kind-filtered-out nodes).
+fn dimmed_color(c: u32) -> u32 {
+    let mix = |f: u32, b: u32| (f * 30 + b * 70) / 100;
+    (mix((c >> 16) & 0xFF, (BG_COLOR >> 16) & 0xFF) << 16)
+        | (mix((c >> 8) & 0xFF, (BG_COLOR >> 8) & 0xFF) << 8)
+        | mix(c & 0xFF, BG_COLOR & 0xFF)
+}
+
+/// Dash pattern per edge kind: is step `step` along the line drawn?
+/// Non-colour encoding so edge kinds stay separable without colour.
+fn edge_on(kind: EdgeKind, step: usize) -> bool {
+    match kind {
+        EdgeKind::Contains => true,
+        EdgeKind::References => step % 10 < 6,
+        EdgeKind::Palette => step % 6 < 3,
+        EdgeKind::Audio => step % 12 < 7 || step % 12 == 9,
+        EdgeKind::Video => step % 8 < 4,
+        EdgeKind::Remap => step % 14 < 10,
+    }
+}
+
+fn cycle_edge_filter(cur: Option<EdgeKind>, reverse: bool) -> Option<EdgeKind> {
+    let idx = cur.map(|k| EDGE_KINDS.iter().position(|&e| e == k).unwrap_or(usize::MAX));
+    match (idx, reverse) {
+        (None, false) => Some(EDGE_KINDS[0]),
+        (None, true) => Some(EDGE_KINDS[EDGE_KINDS.len() - 1]),
+        (Some(i), false) => {
+            if i + 1 >= EDGE_KINDS.len() { None } else { Some(EDGE_KINDS[i + 1]) }
+        }
+        (Some(i), true) => {
+            if i == 0 { None } else { Some(EDGE_KINDS[i - 1]) }
+        }
+    }
+}
+
+fn cycle_kind_filter(cur: Option<NodeKind>) -> Option<NodeKind> {
+    match cur {
+        None => Some(NODE_KINDS[0]),
+        Some(k) => {
+            let i = NODE_KINDS.iter().position(|&n| n == k).unwrap_or(usize::MAX);
+            if i == usize::MAX || i + 1 >= NODE_KINDS.len() {
+                None
+            } else {
+                Some(NODE_KINDS[i + 1])
+            }
+        }
+    }
+}
+
+fn kind_filter_name(k: Option<NodeKind>) -> &'static str {
+    match k {
+        None => "all",
+        Some(NodeKind::Archive) => "Archive",
+        Some(NodeKind::Entry) => "Entry",
+        Some(NodeKind::IniSection) => "IniSection",
+        Some(NodeKind::IniKey) => "IniKey",
+        Some(NodeKind::Image) => "Image",
+        Some(NodeKind::Shape) => "Shape",
+        Some(NodeKind::Audio) => "Audio",
+        Some(NodeKind::Video) => "Video",
+        Some(NodeKind::Palette) => "Palette",
+        Some(NodeKind::Other) => "Other",
+    }
+}
+
+/// Normalise a letter key for binding match (DEP-08): case-insensitive.
+/// Exception: uppercase `K` is matched before normalisation (Shift+K =
+/// reverse edge-filter cycle), so it never reaches this helper.
+fn normalize_key(c: char) -> char {
+    c.to_ascii_lowercase()
 }
 
 struct Canvas {
@@ -768,6 +920,34 @@ impl Canvas {
         }
     }
 
+    fn line_dashed(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, c: u32, kind: EdgeKind) {
+        let dx = (x1 - x0).abs();
+        let dy = -(y1 - y0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let (mut x, mut y) = (x0, y0);
+        let mut step = 0usize;
+        loop {
+            if edge_on(kind, step) {
+                self.px(x, y, c);
+            }
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+            step += 1;
+        }
+    }
+
     fn text(&mut self, x: i64, y: i64, s: &str, c: u32) {
         let mut cx = x;
         for ch in s.bytes() {
@@ -784,16 +964,6 @@ impl Canvas {
     }
 }
 
-fn grayscale_pal() -> [u8; 768] {
-    let mut pal = [0u8; 768];
-    for i in 0..256 {
-        let v = i as u8;
-        pal[i * 3] = v;
-        pal[i * 3 + 1] = v;
-        pal[i * 3 + 2] = v;
-    }
-    pal
-}
 
 fn fit_into(iw: usize, ih: usize, aw: i64, ah: i64) -> (i64, i64, i64, i64) {
     if iw == 0 || ih == 0 || aw <= 0 || ah <= 0 {
@@ -894,21 +1064,34 @@ impl Canvas {
     }
 }
 
+
+static EXPORT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Unique PNG export filename: epoch milliseconds plus a monotonic
+/// counter, so repeated exports never overwrite earlier stills.
+fn unique_export_name(epoch_millis: u128, counter: u64) -> String {
+    format!("cncdepview_preview_{epoch_millis}_{counter}.png")
+}
 fn export_preview(v: &mut View) {
-    let path = "cncdepview_preview.png";
+    let epoch_millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let counter = EXPORT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = unique_export_name(epoch_millis, counter);
     let res: Result<(), String> = match v.preview.as_ref() {
         Some(p) => match &p.media {
             Media::Image(img) => img
-                .save(std::path::Path::new(path))
+                .save(std::path::Path::new(&path))
                 .map_err(|e| e.to_string()),
             Media::Anim { width, height, frames, frame, .. } => {
                 if frames.is_empty() {
                     Err("no frames".into())
                 } else {
-                    let pal = p.palette_for(*frame).unwrap_or_else(grayscale_pal);
+                    let pal = p.palette_for(*frame).unwrap_or_else(cnc_imaging::grayscale_palette);
                     let f = &frames[*frame % frames.len()];
                     cnc_imaging::Image::from_indices(*width, *height, f, &pal, None)
-                        .save(std::path::Path::new(path))
+                        .save(std::path::Path::new(&path))
                         .map_err(|e| e.to_string())
                 }
             }
@@ -922,7 +1105,7 @@ fn export_preview(v: &mut View) {
                 }
                 cnc_imaging::Image::from_rgba(256, 1, rgba)
                     .map_err(|e| format!("{e:?}"))
-                    .and_then(|img| img.save(std::path::Path::new(path)).map_err(|e| e.to_string()))
+                    .and_then(|img| img.save(std::path::Path::new(&path)).map_err(|e| e.to_string()))
             }
             _ => Err("selected node has no still image to export".into()),
         },
@@ -976,7 +1159,7 @@ fn draw_preview(canvas: &mut Canvas, v: &View) {
         Media::Anim { width, height, frames, frame, fps, playing, audio, .. } => {
             if !frames.is_empty() {
                 let reserve = if audio.is_some() { 44 } else { 22 };
-                let pal = p.palette_for(*frame).unwrap_or_else(grayscale_pal);
+                let pal = p.palette_for(*frame).unwrap_or_else(cnc_imaging::grayscale_palette);
                 let img = cnc_imaging::Image::from_indices(*width, *height, &frames[*frame % frames.len()], &pal, None);
                 let (dw, dh, ox, oy) = fit_into(*width as usize, *height as usize, aw - 4, ah - reserve);
                 canvas.blit_image(&img.rgba, img.width as usize, img.height as usize, ax + 2 + ox, ay + 2 + oy, dw, dh);
@@ -1105,20 +1288,47 @@ fn draw_legend(canvas: &mut Canvas, v: &View) {
     canvas.outline(x0, y0, pw, ph, 0x00_33_33_46);
     canvas.text(x0 + 8, y0 + 6, "legend (h)", 0x00_FF_E0_6C);
     let mut y = y0 + 22;
-    let node_kinds = [NodeKind::Archive, NodeKind::Entry, NodeKind::IniSection, NodeKind::IniKey, NodeKind::Image, NodeKind::Shape, NodeKind::Audio, NodeKind::Video, NodeKind::Palette, NodeKind::Other];
-    for kind in node_kinds {
+    for kind in NODE_KINDS {
         canvas.rect(x0 + 8, y + 1, 12, 8, node_color(kind));
         canvas.text(x0 + 24, y, &format!("{kind:?}"), 0x00_CC_CC_DD);
         y += 11;
     }
     y += 4;
-    let edge_kinds = [EdgeKind::Contains, EdgeKind::References, EdgeKind::Palette, EdgeKind::Audio, EdgeKind::Video, EdgeKind::Remap];
-    for kind in edge_kinds {
-        canvas.line(x0 + 8, y + 4, x0 + 20, y + 4, edge_color(kind));
+    for kind in EDGE_KINDS {
+        canvas.line_dashed(x0 + 8, y + 4, x0 + 20, y + 4, edge_color(kind), kind);
         canvas.text(x0 + 24, y, edge_name(kind), 0x00_CC_CC_DD);
         y += 11;
     }
 }
+fn draw_tooltip(canvas: &mut Canvas, v: &View) {
+    let Some(i) = v.hovered else { return };
+    let Some(n) = v.graph.nodes.get(i) else { return };
+    let mut lines: Vec<String> = vec![format!("{:?}  {}", n.kind, n.label)];
+    if !n.detail.is_empty() {
+        lines.extend(wrap_text(&n.detail, 48).into_iter().take(2));
+    }
+    let text_w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as i64 * 8;
+    let bw = text_w + 16;
+    let bh = 12 + lines.len() as i64 * 10;
+    let (x, y) = v.screen_pos(i);
+    let ww = (NODE_W * v.zoom) as i64;
+    let hh = (NODE_H * v.zoom) as i64;
+    let mut bx = x as i64 + ww + 6;
+    let mut by = y as i64 + hh + 4;
+    if bx + bw > canvas.w as i64 {
+        bx = (x as i64 - bw - 6).max(4);
+    }
+    if by + bh > canvas.h as i64 {
+        by = (y as i64 - bh - 4).max(4);
+    }
+    canvas.rect(bx, by, bw, bh, 0x00_14_14_1C);
+    canvas.outline(bx, by, bw, bh, 0x00_77_77_99);
+    for (k, line) in lines.iter().enumerate() {
+        let c = if k == 0 { 0x00_FF_FFFF } else { 0x00_CC_CC_DD };
+        canvas.text(bx + 8, by + 6 + k as i64 * 10, line, c);
+    }
+}
+
 fn draw_view(canvas: &mut Canvas, v: &View) {
     let visible: HashSet<usize> = v.visible.iter().copied().collect();
     // Edges first.
@@ -1133,14 +1343,18 @@ fn draw_view(canvas: &mut Canvas, v: &View) {
         if !visible.contains(&a) || !visible.contains(&b) {
             continue;
         }
+        if !v.kind_matches(a) || !v.kind_matches(b) {
+            continue;
+        }
         let (x0, y0) = v.screen_pos(a);
         let (x1, y1) = v.screen_pos(b);
-        canvas.line(
+        canvas.line_dashed(
             (x0 + NODE_W * v.zoom * 0.5) as i64,
             (y0 + NODE_H * v.zoom * 0.5) as i64,
             (x1 + NODE_W * v.zoom * 0.5) as i64,
             (y1 + NODE_H * v.zoom * 0.5) as i64,
             edge_color(e.kind),
+            e.kind,
         );
     }
     // Nodes.
@@ -1151,25 +1365,29 @@ fn draw_view(canvas: &mut Canvas, v: &View) {
         if ww < 1 || hh < 1 {
             continue;
         }
-        canvas.rect(x as i64, y as i64, ww, hh, node_color(v.graph.nodes[i].kind));
+        let base = node_color(v.graph.nodes[i].kind);
+        let dimmed = !v.kind_matches(i);
+        canvas.rect(x as i64, y as i64, ww, hh, if dimmed { dimmed_color(base) } else { base });
         if v.selected == Some(i) {
             canvas.outline(x as i64 - 1, y as i64 - 1, ww + 2, hh + 2, 0x00_FF_FF_FF);
         }
-        let show_label = (v.zoom > 0.35 && v.graph.nodes[i].kind == NodeKind::Archive)
-            || (v.selected == Some(i) || v.hovered == Some(i))
-            || (v.zoom > 0.5 && v.visible.len() <= 600);
+        let show_label = !dimmed
+            && ((v.zoom > 0.35 && v.graph.nodes[i].kind == NodeKind::Archive)
+                || (v.selected == Some(i) || v.hovered == Some(i))
+                || (v.zoom > 0.5 && v.visible.len() <= 600));
         if show_label {
-            let label: String = v.graph.nodes[i].label.chars().take(16).collect();
-            canvas.text(x as i64 + 2, y as i64 + 2, &label, 0x00_10_10_10);
+            let label: String = v.graph.nodes[i].label.chars().take(32).collect();
+            canvas.text(x as i64 + 2, y as i64 + 2, &label, label_color_for(base));
         }
     }
     // Header / help.
     let stats = v.graph.stats();
     let filter = v.filter.map(edge_name).unwrap_or("all");
     let header = format!(
-        "{} nodes / {} edges   filter: {filter}   layout: {}   {}",
+        "{} nodes / {} edges   filter: {filter}   kind: {}   layout: {}   {}",
         stats.nodes,
         stats.edges,
+        kind_filter_name(v.kind_filter),
         if v.layout == LayoutKind::Layered { "layered" } else { "spring" },
         v.status
     );
@@ -1178,22 +1396,24 @@ fn draw_view(canvas: &mut Canvas, v: &View) {
         let n = &v.graph.nodes[sel];
         let line = format!("{:?}  {}", n.kind, n.label);
         canvas.text(8, 24, &line, 0x00_FF_FF_FF);
-        let detail: String = n.detail.chars().take(140).collect();
-        canvas.text(8, 40, &detail, 0x00_99_99_AA);
+        let cols = ((canvas.w.saturating_sub(16)) / 8).min(160).max(8);
+        for (k, dl) in wrap_text(&n.detail, cols).into_iter().take(2).enumerate() {
+            canvas.text(8, 40 + k as i64 * 12, &dl, 0x00_99_99_AA);
+        }
     }
     if v.searching {
         let q = format!("search: {}", v.query);
-        canvas.text(8, canvas.h as i64 - 40, &q, 0x00_FF_E0_6C);
+        canvas.text(8, canvas.h as i64 - 52, &q, 0x00_FF_E0_6C);
     }
-    canvas.text(
-        8,
-        canvas.h as i64 - 20,
-        "q quit  arrows pan  +/- zoom  t/g layout  f focus  n next archive  p play  x export  k filter  / search  h legend",
-        0x00_77_77_88,
-    );
+    let foot_cols = (canvas.w.saturating_sub(16)) / 8;
+    let foot1: String = "q quit  arrows/WASD pan  +/- zoom  drag pan  wheel zoom  click select  t layered  g spring  f focus  n next-arch  p play".chars().take(foot_cols).collect();
+    let foot2: String = "x export  k/K edge-filter  j kind-filter  / search (Enter next, Bksp del, Esc cancel)  r reset  l log  h legend  Esc clear/quit".chars().take(foot_cols).collect();
+    canvas.text(8, canvas.h as i64 - 36, &foot1, 0x00_77_77_88);
+    canvas.text(8, canvas.h as i64 - 20, &foot2, 0x00_77_77_88);
     draw_legend(canvas, v);
     draw_preview(canvas, v);
     draw_log(canvas, v);
+    draw_tooltip(canvas, v);
 }
 
 struct App {
@@ -1236,11 +1456,13 @@ impl App {
         }
     }
 
-    fn handle_key(&mut self, key: &Key, state: ElementState) {
+    /// Returns true when the caller should quit (`q`, or Esc with
+    /// nothing left to clear). Single Esc site: `View::handle_escape`.
+    fn handle_key(&mut self, key: &Key, state: ElementState) -> bool {
         if state != ElementState::Pressed {
-            return;
+            return false;
         }
-        let Some(v) = self.view.as_mut() else { return };
+        let Some(v) = self.view.as_mut() else { return false };
         if v.searching {
             match key {
                 Key::Character(s) => {
@@ -1257,18 +1479,28 @@ impl App {
                     v.search_next();
                 }
                 Key::Named(NamedKey::Escape) => {
-                    v.searching = false;
-                    v.query.clear();
+                    v.handle_escape();
                 }
                 _ => {}
             }
-            return;
+            return false;
         }
         match key {
             Key::Character(s) => {
                 for c in s.chars() {
-                    match c {
-                        'q' => std::process::exit(0),
+                    // Shift+K (uppercase) = reverse edge-filter cycle.
+                    // Checked before normalisation; every other letter
+                    // binding is case-insensitive via `normalize_key`.
+                    if c == 'K' {
+                        v.filter = cycle_edge_filter(v.filter, true);
+                        v.log.info(format!(
+                            "edge filter: {}",
+                            v.filter.map(edge_name).unwrap_or("all")
+                        ));
+                        continue;
+                    }
+                    match normalize_key(c) {
+                        'q' => return true,
                         'f' => {
                             v.focus = !v.focus;
                             v.rebuild_view();
@@ -1285,18 +1517,17 @@ impl App {
                             v.log.info("layout: spring");
                         }
                         'k' => {
-                            v.filter = match v.filter {
-                                None => Some(EdgeKind::Contains),
-                                Some(EdgeKind::Contains) => Some(EdgeKind::References),
-                                Some(EdgeKind::References) => Some(EdgeKind::Palette),
-                                Some(EdgeKind::Palette) => Some(EdgeKind::Audio),
-                                Some(EdgeKind::Audio) => Some(EdgeKind::Video),
-                                Some(EdgeKind::Video) => Some(EdgeKind::Remap),
-                                Some(EdgeKind::Remap) => None,
-                            };
+                            v.filter = cycle_edge_filter(v.filter, false);
                             v.log.info(format!(
                                 "edge filter: {}",
                                 v.filter.map(edge_name).unwrap_or("all")
+                            ));
+                        }
+                        'j' => {
+                            v.kind_filter = cycle_kind_filter(v.kind_filter);
+                            v.log.info(format!(
+                                "kind filter: {}",
+                                kind_filter_name(v.kind_filter)
                             ));
                         }
                         '/' => {
@@ -1312,11 +1543,11 @@ impl App {
                         }
                         '+' | '=' => v.zoom = (v.zoom * 1.15).min(4.0),
                         '-' => v.zoom = (v.zoom / 1.15).max(0.1),
-                        'n' | 'N' => {
+                        'n' => {
                             v.next_archive();
                             v.log.info(v.status.clone());
                         }
-                        'p' | 'P' => {
+                        'p' => {
                             if let Some(pr) = &mut v.preview {
                                 pr.toggle_play();
                                 if let Some((pos, dur)) = pr.audio_progress(Instant::now()) {
@@ -1330,20 +1561,20 @@ impl App {
                                 }
                             }
                         }
-                        'x' | 'X' => {
+                        'x' => {
                             export_preview(v);
                             v.log.info(v.status.clone());
                         }
-                        'l' | 'L' => {
+                        'l' => {
                             v.log.visible = !v.log.visible;
                         }
-                        'h' | 'H' => {
+                        'h' => {
                             v.show_legend = !v.show_legend;
                         }
-                        'a' | 'A' => v.pan.0 += 40.0,
-                        'd' | 'D' => v.pan.0 -= 40.0,
-                        'w' | 'W' => v.pan.1 += 40.0,
-                        's' | 'S' => v.pan.1 -= 40.0,
+                        'a' => v.pan.0 += 40.0,
+                        'd' => v.pan.0 -= 40.0,
+                        'w' => v.pan.1 += 40.0,
+                        's' => v.pan.1 -= 40.0,
                         _ => {}
                     }
                 }
@@ -1352,16 +1583,10 @@ impl App {
             Key::Named(NamedKey::ArrowRight) => v.pan.0 -= 40.0,
             Key::Named(NamedKey::ArrowUp) => v.pan.1 += 40.0,
             Key::Named(NamedKey::ArrowDown) => v.pan.1 -= 40.0,
-            Key::Named(NamedKey::Escape) => {
-                if v.searching {
-                    v.searching = false;
-                    v.query.clear();
-                } else {
-                    v.preview = None;
-                }
-            }
+            Key::Named(NamedKey::Escape) => return v.handle_escape(),
             _ => {}
         }
+        false
     }
 }
 
@@ -1576,21 +1801,10 @@ impl ApplicationHandler for App {
                         event.logical_key, event.state
                     ));
                 }
-                if event.state == ElementState::Pressed {
-                    if let Key::Named(NamedKey::Escape) = event.logical_key {
-                        if let Some(v) = self.view.as_mut() {
-                            if v.searching {
-                                self.handle_key(&event.logical_key, ElementState::Pressed);
-                                if let Some(w) = &self.window {
-                                    w.request_redraw();
-                                }
-                                return;
-                            }
-                        }
-                        event_loop.exit();
-                    }
+                if self.handle_key(&event.logical_key, event.state) {
+                    event_loop.exit();
+                    return;
                 }
-                self.handle_key(&event.logical_key, event.state);
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
@@ -2071,6 +2285,111 @@ mod tests {
         v.rebuild_view();
         assert_eq!(v.visible.len(), 3);
     }
+
+    #[test]
+    fn node_label_contrast_meets_wcag_aa() {
+        for kind in NODE_KINDS {
+            let bg = node_color(kind);
+            let fg = label_color_for(bg);
+            let ratio = contrast_ratio(fg, bg);
+            assert!(ratio >= 4.5, "{kind:?}: label contrast {ratio:.2} < 4.5");
+        }
+    }
+
+    #[test]
+    fn edge_colours_visible_on_background() {
+        for kind in EDGE_KINDS {
+            let ratio = contrast_ratio(edge_color(kind), BG_COLOR);
+            assert!(ratio >= 3.0, "{kind:?}: edge contrast {ratio:.2} < 3.0");
+        }
+        let contains = contrast_ratio(edge_color(EdgeKind::Contains), BG_COLOR);
+        assert!(contains >= 4.5, "Contains contrast {contains:.2} < 4.5");
+    }
+
+    #[test]
+    fn edge_dash_patterns_differ_per_kind() {
+        // Contains solid; every other kind has at least one gap.
+        assert!(edge_on(EdgeKind::Contains, 1000));
+        for kind in EDGE_KINDS {
+            if kind != EdgeKind::Contains {
+                assert!((0..28).any(|s| !edge_on(kind, s)), "{kind:?} should have gaps");
+                assert!((0..28).any(|s| edge_on(kind, s)), "{kind:?} should draw");
+            }
+        }
+        // Patterns are not identical between any two non-solid kinds.
+        for (a, b) in [(EdgeKind::References, EdgeKind::Palette), (EdgeKind::Audio, EdgeKind::Video), (EdgeKind::Palette, EdgeKind::Remap)] {
+            assert!((0..28).any(|s| edge_on(a, s) != edge_on(b, s)), "{a:?} vs {b:?} patterns identical");
+        }
+    }
+
+    #[test]
+    fn key_normalisation_is_case_insensitive() {
+        for c in "qftgkrjnp x lhwasd".chars().filter(|c| !c.is_whitespace()) {
+            assert_eq!(normalize_key(c), c.to_ascii_lowercase());
+            assert_eq!(normalize_key(c.to_ascii_uppercase()), c.to_ascii_lowercase());
+        }
+        assert_eq!(normalize_key('+'), '+');
+        assert_eq!(normalize_key('/'), '/');
+    }
+
+    #[test]
+    fn edge_filter_cycle_forward_and_reverse() {
+        let mut cur = None;
+        for expected in EDGE_KINDS {
+            cur = cycle_edge_filter(cur, false);
+            assert_eq!(cur, Some(expected));
+        }
+        assert_eq!(cycle_edge_filter(cur, false), None);
+        // Reverse inverts forward, including wrap from `all`.
+        assert_eq!(cycle_edge_filter(None, true), Some(EdgeKind::Remap));
+        assert_eq!(cycle_edge_filter(Some(EdgeKind::Contains), true), None);
+        for kind in EDGE_KINDS {
+            let fwd = cycle_edge_filter(Some(kind), false);
+            assert_eq!(cycle_edge_filter(fwd, true), Some(kind), "reverse of forward from {kind:?}");
+        }
+    }
+
+    #[test]
+    fn kind_filter_cycle_wraps_through_all_kinds() {
+        let mut cur = None;
+        for expected in NODE_KINDS {
+            cur = cycle_kind_filter(cur);
+            assert_eq!(cur, Some(expected));
+        }
+        assert_eq!(cycle_kind_filter(cur), None);
+        assert_eq!(kind_filter_name(None), "all");
+        assert_eq!(kind_filter_name(Some(NodeKind::Archive)), "Archive");
+    }
+
+    #[test]
+    fn escape_clears_search_preview_log_before_quitting() {
+        let mut v = sample_view();
+        v.searching = true;
+        v.query = "a".into();
+        assert!(!v.handle_escape());
+        assert!(!v.searching && v.query.is_empty());
+        v.preview = Some(Preview::group_summary("G", NodeKind::Other, 0, &[]));
+        v.log.visible = true;
+        assert!(!v.handle_escape(), "first Esc clears preview only");
+        assert!(v.preview.is_none() && v.log.visible);
+        assert!(!v.handle_escape(), "second Esc closes log");
+        assert!(!v.log.visible);
+        assert!(v.handle_escape(), "third Esc quits");
+    }
+
+    #[test]
+    fn kind_filter_dims_non_matching_nodes() {
+        let mut v = sample_view();
+        assert!(v.kind_matches(0));
+        v.kind_filter = Some(NodeKind::Archive);
+        assert!(v.kind_matches(0), "Archive node matches");
+        assert!(!v.kind_matches(1), "Shape node filtered out");
+        assert_ne!(dimmed_color(node_color(NodeKind::Shape)), node_color(NodeKind::Shape));
+        // Draw path with filter + hovered tooltip must not panic.
+        v.hovered = Some(1);
+        let mut c = Canvas::new(800, 600);
+        draw_view(&mut c, &v);
+    }
 }
 
 #[cfg(test)]
@@ -2226,5 +2545,13 @@ mod layout_tests {
         assert!(x2 > x1 + 2, "playhead should move right: {x1} -> {x2}");
         assert!(v.preview.as_mut().unwrap().tick(Instant::now()));
         assert!(v.preview.as_ref().unwrap().next_tick().is_some());
+    }
+
+    #[test]
+    fn unique_export_name_no_collision_same_ms() {
+        let a = unique_export_name(1700000000000, 0);
+        let b = unique_export_name(1700000000000, 1);
+        assert_ne!(a, b);
+        assert_eq!(a, "cncdepview_preview_1700000000000_0.png");
     }
 }

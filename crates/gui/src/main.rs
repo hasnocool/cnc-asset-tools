@@ -1,7 +1,7 @@
 //! cncviewer — winit asset viewer for C&C assets: MIX browser, SHP frames,
 //! VQA/WSA playback, image preview, AUD waveform, PAL swatch grid.
 //!
-//! Usage: `cncviewer [path] [--palette <file.pal>]`
+//! Usage: `cncviewer [path] [--palette <file.pal>] [--scale <1|2>]`
 //! `path` may be a MIX archive, SHP, VQA, WSA, PCX/TGA/BMP image, AUD, PAL,
 //! or a directory (scanned for known assets). Files can also be dropped onto
 //! the window at runtime.
@@ -23,7 +23,7 @@ use winit::window::{Window, WindowId};
 
 use content::{AssetKind, Content, ListEntry, LoadError};
 use render::{
-    draw_list, draw_preview, draw_status, fit_size, Canvas, Layout, ROW_H, COLOR_TEXT, COLOR_WARN,
+    draw_list, draw_preview, draw_status, fit_size, normalize_font_scale, Canvas, Layout, ROW_H, COLOR_TEXT, COLOR_WARN,
 };
 
 const SHAPE_FPS: f64 = 10.0;
@@ -53,6 +53,13 @@ pub struct Viewer {
     override_pal: Option<PathBuf>,
     /// When `Some`, a playback tick fires at this instant.
     pub next_tick: Option<Instant>,
+    /// Type-to-search state: query text and whether search is active.
+    pub search_query: String,
+    pub searching: bool,
+    /// Integer font scale, 1 or 2 (F2 toggles, --scale sets at startup).
+    pub font_scale: u32,
+    /// Monotonic counter making PNG save names unique within one millisecond.
+    save_counter: u64,
 }
 
 impl Viewer {
@@ -68,6 +75,10 @@ impl Viewer {
             hint_names: Vec::new(),
             override_pal,
             next_tick: None,
+            search_query: String::new(),
+            searching: false,
+            font_scale: 1,
+            save_counter: 0,
         }
     }
 
@@ -75,6 +86,8 @@ impl Viewer {
     pub fn open(&mut self, path: &Path) {
         self.warning = None;
         self.next_tick = None;
+        self.searching = false;
+        self.search_query.clear();
         if path.is_dir() {
             match content::scan_directory(path) {
                 Ok(entries) => {
@@ -311,6 +324,88 @@ impl Viewer {
         self.list_offset = self.list_offset.min(max_off);
     }
 
+    /// Set the integer font scale (normalized to 1..=2).
+    pub fn set_font_scale(&mut self, scale: u32) {
+        self.font_scale = normalize_font_scale(scale);
+    }
+
+    /// Toggle font scale 1x to 2x and back. Returns the new scale.
+    pub fn toggle_font_scale(&mut self) -> u32 {
+        self.font_scale = if self.font_scale >= 2 { 1 } else { 2 };
+        self.status = format!("font scale: {}x", self.font_scale);
+        self.font_scale
+    }
+
+    /// Begin type-to-search over entry labels. Clears any previous
+    /// query; selection does not move until text is typed.
+    pub fn start_search(&mut self) {
+        self.searching = true;
+        self.search_query.clear();
+        self.status = "/: type to search, Enter next, Esc cancel".to_string();
+    }
+
+    /// Cancel search: exit search mode and clear the query. Selection
+    /// stays where the last jump left it.
+    pub fn cancel_search(&mut self) {
+        self.searching = false;
+        self.search_query.clear();
+        self.status = "search cancelled".to_string();
+    }
+
+    fn search_matches(&self) -> Vec<usize> {
+        let labels: Vec<String> = self.entries.iter().map(|e| e.label.clone()).collect();
+        search_matches(&labels, &self.search_query)
+    }
+
+    fn jump_to_search_match(&mut self, after_selected: bool) {
+        let matches = self.search_matches();
+        if matches.is_empty() {
+            self.status = format_search_status(&self.search_query, &matches, self.selected);
+            return;
+        }
+        let target = if after_selected {
+            next_search_match(&matches, self.selected)
+        } else {
+            match_at_or_after(&matches, self.selected)
+        };
+        if let Some(t) = target {
+            self.selected = t;
+        }
+        self.status = format_search_status(&self.search_query, &matches, self.selected);
+    }
+
+    /// Append a typed character while searching and jump to the first
+    /// match at or after the current selection (wrapping).
+    pub fn search_push(&mut self, ch: char) {
+        if !self.searching {
+            return;
+        }
+        self.search_query.push(ch);
+        self.jump_to_search_match(false);
+    }
+
+    /// Delete the last query character while searching and re-jump.
+    pub fn search_backspace(&mut self) {
+        if !self.searching {
+            return;
+        }
+        self.search_query.pop();
+        if self.search_query.is_empty() {
+            self.status = "/: type to search, Enter next, Esc cancel".to_string();
+        } else {
+            self.jump_to_search_match(false);
+        }
+    }
+
+    /// Jump to the next match after the current selection (Enter while
+    /// searching), wrapping around the list.
+    pub fn search_next(&mut self) {
+        if !self.searching || self.search_query.is_empty() {
+            return;
+        }
+        self.jump_to_search_match(true);
+    }
+
     /// Handle a left click at window coordinates. Clicking a list row
     /// selects it; clicking the already-selected row (or double-clicking
     /// a row) previews it. Clicking the preview panel toggles play/pause
@@ -395,14 +490,13 @@ impl Viewer {
                 return;
             }
         };
-        let name = format!(
-            "cncviewer_{}_{}.png",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-            content_slot(content)
-        );
+        let epoch_millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let counter = self.save_counter;
+        self.save_counter += 1;
+        let name = unique_save_name(epoch_millis, content_slot(content), counter);
         match image.save(Path::new(&name)) {
             Ok(()) => self.status = format!("saved {name}"),
             Err(e) => self.status = format!("save failed: {e}"),
@@ -418,6 +512,8 @@ impl Viewer {
         self.open_path = None;
         self.warning = None;
         self.next_tick = None;
+        self.searching = false;
+        self.search_query.clear();
         self.status = "closed — drop a file or restart with a path".to_string();
     }
 
@@ -428,14 +524,14 @@ impl Viewer {
             format!("  |  {} items", self.entries.len())
         };
         format!(
-            "q quit  Esc close  s save PNG  Up/Dn/click/wheel navigate  Enter/dbl-click preview  </> frame  Space/click-preview play{}",
+            "q quit  Esc close  s save PNG  / search  F2 font scale  Up/Dn/click/wheel navigate  Enter/dbl-click preview  ,/. frame  Left/Right frame (no list)  Space/click-preview play{}",
             counts
         )
     }
 }
 
 /// Map a click at (`x`, `y`) to a list entry index, mirroring `draw_list`:
-/// row `vi` occupies y in `[list_y + 2 + vi*ROW_H, +ROW_H)`. Returns `None`
+/// row `vi` occupies y in `[list_y + 2 + vi*layout.row_h, +layout.row_h)`. Returns `None`
 /// outside the list panel, above/below the visible rows, or past the last
 /// entry.
 fn list_row_at(layout: &Layout, offset: usize, x: f64, y: f64, entry_count: usize) -> Option<usize> {
@@ -446,7 +542,7 @@ fn list_row_at(layout: &Layout, offset: usize, x: f64, y: f64, entry_count: usiz
     if rel < 0.0 {
         return None;
     }
-    let vi = (rel / ROW_H as f64) as usize;
+    let vi = (rel / layout.row_h as f64) as usize;
     if vi >= layout.list_h_rows {
         return None;
     }
@@ -497,6 +593,57 @@ fn content_slot(content: &Content) -> &'static str {
         Content::Audio { .. } => "aud",
         Content::Palette { .. } => "pal",
     }
+}
+
+/// Case-insensitive substring search over labels (depview semantics).
+/// Empty query matches nothing.
+fn search_matches(labels: &[String], query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let q = query.to_ascii_lowercase();
+    labels
+        .iter()
+        .enumerate()
+        .filter(|(_, label)| label.to_ascii_lowercase().contains(&q))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// First match at or after <selected<, wrapping to the first match.
+fn match_at_or_after(matches: &[usize], selected: usize) -> Option<usize> {
+    matches
+        .iter()
+        .copied()
+        .find(|m| *m >= selected)
+        .or_else(|| matches.first().copied())
+}
+
+/// First match strictly after <selected<, wrapping to the first match.
+fn next_search_match(matches: &[usize], selected: usize) -> Option<usize> {
+    matches
+        .iter()
+        .copied()
+        .find(|m| *m > selected)
+        .or_else(|| matches.first().copied())
+}
+
+/// Status text shown while searching: query plus match count and the
+/// 1-based position of the current selection among matches, or a
+/// no-match message.
+fn format_search_status(query: &str, matches: &[usize], selected: usize) -> String {
+    if matches.is_empty() {
+        format!("no match for '{}'", query)
+    } else {
+        let pos = matches.iter().position(|m| *m == selected).map(|p| p + 1).unwrap_or(0);
+        format!("/{query}: {pos}/{} matches", matches.len())
+    }
+}
+
+/// Unique PNG save filename: epoch milliseconds plus a monotonic
+/// counter, so saves within the same millisecond never collide.
+fn unique_save_name(epoch_millis: u128, slot: &str, counter: u64) -> String {
+    format!("cncviewer_{epoch_millis}_{slot}_{counter}.png")
 }
 
 /// Best-effort magic sniff for entries without a usable extension hint.
@@ -556,9 +703,22 @@ impl App {
         let mut line1 = self.viewer.status.clone();
         if let Some(w) = &self.viewer.warning {
             line1.push_str("  |  ");
-            line1.push_str(w);
+            if w.starts_with("warning:") {
+                line1.push_str(w);
+            } else {
+                line1.push_str(&format!("warning: {w}"));
+            }
         }
         [line1, self.viewer.status_line2()]
+    }
+
+    fn apply_font_scale(&mut self) {
+        let scale = self.viewer.font_scale;
+        if let Some(state) = &mut self.window {
+            let (w, h) = state.size;
+            state.layout = Layout::new_with_scale(w as i64, h as i64, scale);
+            state.canvas.scale = state.layout.scale;
+        }
     }
 
     fn redraw(&mut self) {
@@ -652,8 +812,9 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         }
-        let canvas = Canvas::new(size.0 as usize, size.1 as usize);
-        let layout = Layout::new(size.0 as i64, size.1 as i64);
+        let mut canvas = Canvas::new(size.0 as usize, size.1 as usize);
+        let layout = Layout::new_with_scale(size.0 as i64, size.1 as i64, self.viewer.font_scale);
+        canvas.scale = layout.scale;
         let win_handle = arc.clone();
         self.window = Some(AppState {
             window: win_handle,
@@ -681,7 +842,8 @@ impl ApplicationHandler for App {
                         std::num::NonZeroU32::new(h).expect("size clamped nonzero"),
                     );
                     state.canvas = Canvas::new(w as usize, h as usize);
-                    state.layout = Layout::new(w as i64, h as i64);
+                    state.layout = Layout::new_with_scale(w as i64, h as i64, self.viewer.font_scale);
+                    state.canvas.scale = state.layout.scale;
                     state.window.request_redraw();
                 }
             }
@@ -755,10 +917,32 @@ impl App {
             v.next_tick = None;
         };
 
+        if self.viewer.searching {
+            match key {
+                Key::Named(NamedKey::Escape) => self.viewer.cancel_search(),
+                Key::Named(NamedKey::Enter) => self.viewer.search_next(),
+                Key::Named(NamedKey::Backspace) => self.viewer.search_backspace(),
+                Key::Character(s) => {
+                    for c in s.chars() {
+                        if !c.is_control() {
+                            self.viewer.search_push(c);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         match (phys, key) {
             (PhysicalKey::Code(KeyCode::KeyQ), _) => event_loop.exit(),
             (_, Key::Named(NamedKey::Escape)) => self.viewer.close(),
             (PhysicalKey::Code(KeyCode::KeyS), _) => self.viewer.save_png(),
+            (PhysicalKey::Code(KeyCode::Slash), _) => self.viewer.start_search(),
+            (_, Key::Named(NamedKey::F2)) => {
+                self.viewer.toggle_font_scale();
+                self.apply_font_scale();
+            }
 
             // Frame step / play controls
             (PhysicalKey::Code(KeyCode::Comma), _) => {
@@ -809,14 +993,26 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mut path: Option<PathBuf> = None;
     let mut override_pal: Option<PathBuf> = None;
+    let mut font_scale: u32 = 1;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--palette" => {
                 override_pal = args.next().map(PathBuf::from);
             }
+            "--scale" => {
+                let v = args.next().unwrap_or_default();
+                match v.parse::<u32>() {
+                    Ok(n) if n == 1 || n == 2 => font_scale = n,
+                    _ => {
+                        eprintln!("invalid --scale value: {v} (expected 1 or 2)");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--help" | "-h" => {
                 println!(
-                    "usage: cncviewer [path] [--palette <file.pal>]\n  path: MIX | SHP | VQA | WSA | PCX | TGA | BMP | AUD | PAL | directory"
+                    "usage: cncviewer [path] [--palette <file.pal>] [--scale <1|2>]\n  path: MIX | SHP | VQA | WSA | PCX | TGA | BMP | AUD | PAL | directory
+  --scale <1|2>: font scale (default 1; F2 toggles 1x/2x)"
                 );
                 return;
             }
@@ -832,8 +1028,10 @@ fn main() {
     }
 
     let event_loop = EventLoop::new().expect("event loop creation requires a display (X11/Wayland)");
+    let mut viewer = Viewer::new(override_pal);
+    viewer.set_font_scale(font_scale);
     let mut app = App {
-        viewer: Viewer::new(override_pal),
+        viewer,
         window: None,
         initial_path: path,
         ctx: None,
@@ -1287,5 +1485,110 @@ mod tests {
             _ => panic!(),
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn viewer_with_labels(labels: &[&str]) -> Viewer {
+        let mut v = Viewer::new(None);
+        v.entries = labels
+            .iter()
+            .map(|label| ListEntry {
+                label: label.to_string(),
+                path: PathBuf::from(format!("{label}.bin")),
+                mix_id: None,
+                kind: AssetKind::Unknown,
+            })
+            .collect();
+        v
+    }
+
+    #[test]
+    fn search_matches_case_insensitive_and_status() {
+        let labels = vec!["Alpha.SHP".to_string(), "beta.PAL".to_string(), "ALPHABET.SHP".to_string()];
+        assert_eq!(search_matches(&labels, "alpha"), vec![0, 2]);
+        assert_eq!(search_matches(&labels, "ALPHA"), vec![0, 2]);
+        assert!(search_matches(&labels, "").is_empty());
+        assert!(search_matches(&labels, "zzz").is_empty());
+        assert_eq!(match_at_or_after(&[0, 2], 1), Some(2));
+        assert_eq!(match_at_or_after(&[0, 2], 2), Some(2));
+        assert_eq!(match_at_or_after(&[0, 2], 3), Some(0));
+        assert_eq!(next_search_match(&[0, 2], 0), Some(2));
+        assert_eq!(next_search_match(&[0, 2], 2), Some(0));
+        assert_eq!(format_search_status("alpha", &[0, 2], 2), "/alpha: 2/2 matches");
+        assert_eq!(format_search_status("zzz", &[], 0), "no match for 'zzz'");
+    }
+
+    #[test]
+    fn viewer_search_typing_jumps_enter_cycles_esc_cancels() {
+        let mut v = viewer_with_labels(&["one.SHP", "two.PAL", "three.SHP", "onetwo.PAL"]);
+        v.selected = 0;
+        v.start_search();
+        assert!(v.searching);
+        v.search_push('o');
+        assert_eq!(v.selected, 0);
+        assert_eq!(v.status, "/o: 1/3 matches");
+        v.search_next();
+        assert_eq!(v.selected, 1);
+        assert_eq!(v.status, "/o: 2/3 matches");
+        v.search_next();
+        assert_eq!(v.selected, 3);
+        v.search_next();
+        assert_eq!(v.selected, 0);
+        v.search_push('n');
+        assert_eq!(v.selected, 0);
+        assert_eq!(v.status, "/on: 1/2 matches");
+        v.search_next();
+        assert_eq!(v.selected, 3);
+        v.search_backspace();
+        assert_eq!(v.search_query, "o");
+        assert_eq!(v.selected, 3);
+        v.search_push('z');
+        assert_eq!(v.selected, 3);
+        assert_eq!(v.status, "no match for 'oz'");
+        v.cancel_search();
+        assert!(!v.searching);
+        assert!(v.search_query.is_empty());
+    }
+
+    #[test]
+    fn unique_save_name_no_collision_same_ms() {
+        let a = unique_save_name(1700000000000, "shp", 0);
+        let b = unique_save_name(1700000000000, "shp", 1);
+        assert_ne!(a, b);
+        assert_eq!(a, "cncviewer_1700000000000_shp_0.png");
+        assert_ne!(a, unique_save_name(1700000000000, "anim", 0));
+    }
+
+    #[test]
+    fn font_scale_toggle_and_set() {
+        let mut v = Viewer::new(None);
+        assert_eq!(v.font_scale, 1);
+        assert_eq!(v.toggle_font_scale(), 2);
+        assert!(v.status.contains("2x"));
+        assert_eq!(v.toggle_font_scale(), 1);
+        v.set_font_scale(9);
+        assert_eq!(v.font_scale, 2);
+        v.set_font_scale(0);
+        assert_eq!(v.font_scale, 1);
+    }
+
+    #[test]
+    fn footer_hints_and_warning_prefix() {
+        let mut v = Viewer::new(None);
+        v.warning = Some("no palette found; using grayscale ramp".to_string());
+        let [l1, l2] = App {
+            viewer: v,
+            window: None,
+            initial_path: None,
+            ctx: None,
+            cursor: (0.0, 0.0),
+            last_click: None,
+            wheel_accum: 0.0,
+        }
+        .status_lines();
+        assert!(l1.contains("warning: no palette found"), "{l1}");
+        assert!(l2.contains(",/. frame"), "{l2}");
+        assert!(l2.contains("Left/Right frame (no list)"), "{l2}");
+        assert!(l2.contains("/ search"), "{l2}");
+        assert!(l2.contains("F2 font scale"), "{l2}");
     }
 }

@@ -1,4 +1,4 @@
-use super::{Image, ImageError};
+use super::{checked_rgba_len, Image, ImageError};
 
 /// Decode a PCX image.
 ///
@@ -53,10 +53,11 @@ pub fn decode(bytes: &[u8]) -> Result<(Image, Option<[u8; 768]>), ImageError> {
         pal_data = Some(pal);
     }
 
+    let rgba_len = checked_rgba_len(width, height)?;
     let mut pos = 128usize;
     let w = width as usize;
     let h = height as usize;
-    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    let mut rgba = vec![0u8; rgba_len];
     let mut planes: Vec<Vec<u8>> = vec![vec![0u8; bytes_per_line]; nplanes as usize];
 
     let pal_at = |pal: &Option<[u8; 768]>, idx: usize, default: (u8, u8, u8)| {

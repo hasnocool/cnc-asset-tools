@@ -9,6 +9,6 @@ description = "MIX archive list/extract/create plus C&C Remastered install disco
 path = "src/lib.rs"
 
 [dependencies]
-cnc_crc = { path = "../../../CnCRemasteredRustMigration/rust/cnc_crc" }
-cnc_pkstraw = { path = "../../../CnCRemasteredRustMigration/rust/cnc_pkstraw" }
-cnc_blwstraw = { path = "../../../CnCRemasteredRustMigration/rust/cnc_blwstraw" }
+cnc_crc = { path = "../vendor/cnc_crc" }
+cnc_pkstraw = { path = "../vendor/cnc_pkstraw" }
+cnc_blwstraw = { path = "../vendor/cnc_blwstraw" }

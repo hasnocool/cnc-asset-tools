@@ -3,39 +3,77 @@
 //!
 //! Usage:
 //! ```text
-//! cncdeps scan <root> [--no-ini] [--max-entries N] [--out graph.json]
-//! cncdeps stats <graph.json>
-//! cncdeps query <graph.json> <node-label-or-id> [--refs] [--deps] [--path <target>]
-//! cncdeps tree <graph.json> <root> [--depth N]
+//! cncdeps scan <root> [--no-ini] [--max-entries N=100000] [--out graph.json]
+//! cncdeps stats [--json] <graph.json>
+//! cncdeps query [--json] <graph.json> <node-label-or-id> [--refs] [--deps] [--path <target>]
+//! cncdeps tree <graph.json> <root> [--depth N=5]
 //! cncdeps dot <graph.json> [--edge contains|references|palette|audio|video|remap] [--out file]
 //! cncdeps mermaid <graph.json> [--edge K] [--out file]
 //! ```
-//! Exit 0 on success, 1 on error.
+//! Exit 0 success, 1 runtime error, 2 usage error (usage errors on stderr).
+//! Error prefix: `error: {msg}` on stderr (one prefix for this binary).
 
 use std::collections::VecDeque;
 use std::process::ExitCode;
 
 use cnc_deps::{EdgeKind, Graph, NodeId, ScanOptions};
 
+/// Error with exit code: 1 runtime, 2 usage. Empty msg = silent.
+#[derive(Debug)]
+struct CliError {
+    msg: String,
+    code: u8,
+}
+
+impl CliError {
+    fn usage(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            code: 2,
+        }
+    }
+    fn runtime(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            code: 1,
+        }
+    }
+}
+
+impl From<String> for CliError {
+    fn from(msg: String) -> Self {
+        Self::runtime(msg)
+    }
+}
+
+impl From<&str> for CliError {
+    fn from(msg: &str) -> Self {
+        Self::runtime(msg)
+    }
+}
+
+type CliResult<T> = Result<T, CliError>;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::from(1)
+            if !e.msg.is_empty() {
+                eprintln!("error: {}", e.msg);
+            }
+            ExitCode::from(e.code)
         }
     }
 }
 
-fn run(args: &[String]) -> Result<ExitCode, String> {
+fn run(args: &[String]) -> CliResult<ExitCode> {
     let Some(cmd) = args.first() else {
-        print_usage();
-        return Ok(ExitCode::from(2));
+        return Err(CliError::usage(usage_text()));
     };
-    // Consistent choice: subcommand `--help`/`-h` anywhere prints usage, exit 0.
+    // `<cmd> --help` prints that subcommand's usage to stdout, exit 0.
     if args[1..].iter().any(|a| a == "--help" || a == "-h") {
-        print_usage();
+        print!("{}", help_for(cmd));
         return Ok(ExitCode::SUCCESS);
     }
     match cmd.as_str() {
@@ -49,21 +87,61 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             print_usage();
             Ok(ExitCode::SUCCESS)
         }
-        other => Err(format!("unknown command `{other}` (try --help)")),
+        other => Err(CliError::usage(format!(
+            "unknown command '{other}' (try --help)"
+        ))),
     }
 }
 
+fn help_for(cmd: &str) -> String {
+    let text = match cmd {
+        "scan" => "usage: cncdeps scan <root> [--no-ini] [--max-entries N=100000] [--out graph.json]\n  example: cncdeps scan /path/to/install --out graph.json\n",
+        "stats" => "usage: cncdeps stats [--json] <graph.json>\n  example: cncdeps stats graph.json\n",
+        "query" => "usage: cncdeps query [--json] <graph.json> <node-label-or-id> [--refs] [--deps] [--path <target>]\n  example: cncdeps query graph.json conquer.mix --deps\n",
+        "tree" => "usage: cncdeps tree <graph.json> <root> [--depth N=5]\n  example: cncdeps tree graph.json conquer.mix --depth 5\n",
+        "dot" => "usage: cncdeps dot <graph.json> [--edge contains|references|palette|audio|video|remap] [--out file]\n  example: cncdeps dot graph.json --out graph.dot\n",
+        "mermaid" => "usage: cncdeps mermaid <graph.json> [--edge KIND] [--out file]\n  example: cncdeps mermaid graph.json --out graph.mmd\n",
+        _ => return usage_text().to_string(),
+    };
+    format!("{text}exit codes: 0 success, 1 runtime error, 2 usage error.\n")
+}
+
+fn usage_text() -> &'static str {
+    "usage:\n  cncdeps scan <root> [--no-ini] [--max-entries N=100000] [--out graph.json]\n  cncdeps stats [--json] <graph.json>\n  cncdeps query [--json] <graph.json> <node-label-or-id> [--refs] [--deps] [--path <target>]\n  cncdeps tree <graph.json> <root> [--depth N=5]\n  cncdeps dot <graph.json> [--edge contains|references|palette|audio|video|remap] [--out file]\n  cncdeps mermaid <graph.json> [--edge KIND] [--out file]\n\nnotes:\n  errors: `error: {msg}` on stderr.\n  exit codes: 0 success, 1 runtime error, 2 usage error.\n\nexamples:\n  cncdeps scan /path/to/install --out graph.json\n  cncdeps stats graph.json\n  cncdeps query graph.json conquer.mix --deps\n  cncdeps tree graph.json conquer.mix --depth 5\n  cncdeps dot graph.json --out graph.dot\n  cncdeps mermaid graph.json --out graph.mmd\n"
+}
+
 fn print_usage() {
-    println!(
-        "usage:\n  cncdeps scan <root> [--no-ini] [--max-entries N] [--out graph.json]\n  cncdeps stats <graph.json>\n  cncdeps query <graph.json> <node-label-or-id> [--refs] [--deps] [--path <target>]\n  cncdeps tree <graph.json> <root> [--depth N]\n  cncdeps dot <graph.json> [--edge KIND] [--out file]\n  cncdeps mermaid <graph.json> [--edge KIND] [--out file]"
-    );
+    print!("{}", usage_text());
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Strip `--json` flags; returns (json, remaining args).
+fn take_json_flag(args: &[String]) -> (bool, Vec<String>) {
+    let json = args.iter().any(|a| a == "--json");
+    let rest = args.iter().filter(|a| *a != "--json").cloned().collect();
+    (json, rest)
 }
 
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
 
-fn parse_edge_kind(s: &str) -> Result<EdgeKind, String> {
+fn parse_edge_kind(s: &str) -> CliResult<EdgeKind> {
     match s {
         "contains" => Ok(EdgeKind::Contains),
         "references" => Ok(EdgeKind::References),
@@ -71,7 +149,9 @@ fn parse_edge_kind(s: &str) -> Result<EdgeKind, String> {
         "audio" => Ok(EdgeKind::Audio),
         "video" => Ok(EdgeKind::Video),
         "remap" => Ok(EdgeKind::Remap),
-        other => Err(format!("unknown edge kind `{other}` (contains|references|palette|audio|video|remap)")),
+        other => Err(CliError::usage(format!(
+            "unknown edge kind '{other}' (contains|references|palette|audio|video|remap)"
+        ))),
     }
 }
 
@@ -117,23 +197,115 @@ fn print_node(n: &cnc_deps::Node) {
 }
 
 /// Value after flag at `*i`; advances `*i`. Errors naming flag if missing or another flag.
-fn flag_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+fn flag_value(args: &[String], i: &mut usize, flag: &str) -> CliResult<String> {
     *i += 1;
     args.get(*i)
         .filter(|v| !v.starts_with("--"))
-        .ok_or_else(|| format!("{flag} needs a value"))
+        .ok_or_else(|| CliError::usage(format!("{flag} needs a value")))
         .map(|s| s.clone())
 }
 
-fn unknown_flag(a: &str) -> String {
-    format!("unknown flag `{a}`")
+fn unknown_flag(a: &str) -> CliError {
+    CliError::usage(format!("unknown flag '{a}'"))
+}
+
+fn unexpected_arg(a: &str) -> CliError {
+    CliError::usage(format!("unexpected argument '{a}'"))
+}
+
+fn node_json(n: &cnc_deps::Node) -> String {
+    format!(
+        "{{\"id\": {}, \"label\": \"{}\", \"kind\": \"{:?}\", \"detail\": \"{}\"}}",
+        n.id.0,
+        json_escape(&n.label),
+        n.kind,
+        json_escape(&n.detail)
+    )
+}
+
+fn neighbor_json(e: &cnc_deps::Edge, n: &cnc_deps::Node) -> String {
+    format!("{{\"id\": {}, \"label\": \"{}\", \"kind\": \"{:?}\", \"edge\": \"{}\", \"edge_label\": \"{}\"}}", n.id.0, json_escape(&n.label), n.kind, edge_name(e.kind), json_escape(&e.label))
+}
+
+/// One JSON object for `stats --json`; keys mirror the text fields.
+fn stats_json(s: &cnc_deps::GraphStats) -> String {
+    let by_kind: Vec<String> = s
+        .by_kind
+        .iter()
+        .map(|(k, n)| format!("\"{:?}\": {n}", k))
+        .collect();
+    let edges_by_kind: Vec<String> = s
+        .edges_by_kind
+        .iter()
+        .map(|(k, n)| format!("\"{:?}\": {n}", k))
+        .collect();
+    format!(
+        "{{\"nodes\": {}, \"edges\": {}, \"by_kind\": {{{}}}, \"edges_by_kind\": {{{}}}}}",
+        s.nodes,
+        s.edges,
+        by_kind.join(", "),
+        edges_by_kind.join(", ")
+    )
+}
+
+/// One JSON object for `query --json`. `path` is Some only when --path given
+/// (None inner = no path found, emitted as null).
+fn query_json(
+    g: &Graph,
+    node: &cnc_deps::Node,
+    refs: bool,
+    deps: bool,
+    path: Option<Option<Vec<NodeId>>>,
+) -> String {
+    let id = node.id;
+    let refs_json: Vec<String> = if refs {
+        g.neighbors(id)
+            .filter(|(e, _)| e.to == id)
+            .map(|(e, n)| neighbor_json(e, n))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let deps_json: Vec<String> = if deps {
+        g.neighbors(id)
+            .filter(|(e, _)| e.from == id)
+            .map(|(e, n)| neighbor_json(e, n))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let path_json = match &path {
+        None => ", \"path\": null".to_string(),
+        Some(None) => ", \"path\": null".to_string(),
+        Some(Some(p)) => {
+            let items: Vec<String> = p
+                .iter()
+                .filter_map(|nid| g.node(*nid))
+                .map(|n| {
+                    format!(
+                        "{{\"id\": {}, \"label\": \"{}\"}}",
+                        n.id.0,
+                        json_escape(&n.label)
+                    )
+                })
+                .collect();
+            format!(", \"path\": [{}]", items.join(", "))
+        }
+    };
+    format!(
+        "{{\"node\": {}, \"refs\": [{}], \"deps\": [{}]{}}}",
+        node_json(node),
+        refs_json.join(", "),
+        deps_json.join(", "),
+        path_json
+    )
 }
 
 // ---------------------------------------------------------------------------
 // scan
 // ---------------------------------------------------------------------------
 
-fn cmd_scan(args: &[String]) -> Result<ExitCode, String> {
+fn cmd_scan(args: &[String]) -> CliResult<ExitCode> {
     let mut root: Option<String> = None;
     let mut opts = ScanOptions::default();
     let mut out: Option<String> = None;
@@ -143,21 +315,23 @@ fn cmd_scan(args: &[String]) -> Result<ExitCode, String> {
             "--no-ini" => opts.parse_ini = false,
             "--max-entries" => {
                 let v = flag_value(args, &mut i, "--max-entries")?;
-                opts.max_entries = v.parse().map_err(|_| "--max-entries needs a number".to_string())?;
+                opts.max_entries = v
+                    .parse()
+                    .map_err(|_| CliError::usage("--max-entries needs a number"))?;
             }
             "--out" => {
                 out = Some(flag_value(args, &mut i, "--out")?);
             }
             other if other.starts_with("--") => return Err(unknown_flag(other)),
             other if root.is_none() => root = Some(other.to_string()),
-            other => return Err(format!("unexpected argument `{other}`")),
+            other => return Err(unexpected_arg(other)),
         }
         i += 1;
     }
-    let root = root.ok_or("scan needs <root>")?;
+    let root = root.ok_or_else(|| CliError::usage("scan needs <root>"))?;
     let start = std::time::Instant::now();
-    let graph = cnc_deps::scan_root(std::path::Path::new(&root), &opts)
-        .map_err(|e| e.to_string())?;
+    let graph =
+        cnc_deps::scan_root(std::path::Path::new(&root), &opts).map_err(|e| e.to_string())?;
     let stats = graph.stats();
     let elapsed = start.elapsed();
     println!("scanned {} in {:.2?}", root, elapsed);
@@ -180,16 +354,23 @@ fn cmd_scan(args: &[String]) -> Result<ExitCode, String> {
 // stats
 // ---------------------------------------------------------------------------
 
-fn cmd_stats(args: &[String]) -> Result<ExitCode, String> {
+fn cmd_stats(args: &[String]) -> CliResult<ExitCode> {
+    let (json, args) = take_json_flag(args);
     if let Some(f) = args.iter().find(|a| a.starts_with("--")) {
         return Err(unknown_flag(f));
     }
     if args.len() > 1 {
-        return Err(format!("unexpected argument `{}`", args[1]));
+        return Err(unexpected_arg(&args[1]));
     }
-    let path = args.first().ok_or("stats needs <graph.json>")?;
+    let path = args
+        .first()
+        .ok_or_else(|| CliError::usage("stats needs <graph.json>"))?;
     let g = load_graph(path)?;
     let s = g.stats();
+    if json {
+        println!("{}", stats_json(&s));
+        return Ok(ExitCode::SUCCESS);
+    }
     println!("nodes: {}", s.nodes);
     for (k, n) in &s.by_kind {
         println!("  {:?}: {n}", k);
@@ -205,15 +386,17 @@ fn cmd_stats(args: &[String]) -> Result<ExitCode, String> {
 // query
 // ---------------------------------------------------------------------------
 
-fn cmd_query(args: &[String]) -> Result<ExitCode, String> {
+fn cmd_query(args: &[String]) -> CliResult<ExitCode> {
     let mut pos: Vec<String> = Vec::new();
     let mut refs = false;
+    let mut json = false;
     let mut path_target: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--refs" => refs = true,
             "--deps" => {}
+            "--json" => json = true,
             "--path" => {
                 path_target = Some(flag_value(args, &mut i, "--path")?);
             }
@@ -224,14 +407,33 @@ fn cmd_query(args: &[String]) -> Result<ExitCode, String> {
     }
     let deps = args.iter().any(|a| a == "--deps");
     if pos.len() > 2 {
-        return Err(format!("unexpected argument `{}`", pos[2]));
+        return Err(unexpected_arg(&pos[2]));
     }
     if pos.len() < 2 {
-        return Err("query needs <graph.json> <node-label-or-id>".into());
+        return Err(CliError::usage(
+            "query needs <graph.json> <node-label-or-id>",
+        ));
     }
     let g = load_graph(&pos[0])?;
-    let node = find_node(&g, &pos[1]).ok_or_else(|| format!("no node matching `{}`", pos[1]))?;
+    let node = find_node(&g, &pos[1])
+        .ok_or_else(|| CliError::runtime(format!("no node matching '{}'", pos[1])))?;
     let id = node.id;
+
+    // Resolve path up front so --json and text share the same errors.
+    let path_result: Option<Option<Vec<NodeId>>> = match &path_target {
+        None => None,
+        Some(target) => {
+            let Some(target_id) = node_id(&g, target) else {
+                return Err(CliError::runtime(format!("no node matching '{target}'")));
+            };
+            Some(shortest_path(&g, id, target_id))
+        }
+    };
+
+    if json {
+        println!("{}", query_json(&g, node, refs, deps, path_result));
+        return Ok(ExitCode::SUCCESS);
+    }
     print_node(node);
 
     if refs {
@@ -248,14 +450,11 @@ fn cmd_query(args: &[String]) -> Result<ExitCode, String> {
             }
         }
     }
-    if let Some(target) = path_target {
-        let Some(target_id) = node_id(&g, &target) else {
-            return Err(format!("no node matching `{target}`"));
-        };
-        match shortest_path(&g, id, target_id) {
+    if let Some(p) = &path_result {
+        match p {
             Some(p) => {
                 println!("path ({} hops):", p.len() - 1);
-                for nid in &p {
+                for nid in p {
                     if let Some(n) = g.node(*nid) {
                         println!("  {}: {}", n.id.0, n.label);
                     }
@@ -310,7 +509,7 @@ fn shortest_path(g: &Graph, from: NodeId, to: NodeId) -> Option<Vec<NodeId>> {
 // tree
 // ---------------------------------------------------------------------------
 
-fn cmd_tree(args: &[String]) -> Result<ExitCode, String> {
+fn cmd_tree(args: &[String]) -> CliResult<ExitCode> {
     let mut pos = Vec::new();
     let mut depth = 5usize;
     let mut i = 0;
@@ -318,7 +517,9 @@ fn cmd_tree(args: &[String]) -> Result<ExitCode, String> {
         match args[i].as_str() {
             "--depth" => {
                 let v = flag_value(args, &mut i, "--depth")?;
-                depth = v.parse().map_err(|_| "--depth needs a number".to_string())?;
+                depth = v
+                    .parse()
+                    .map_err(|_| CliError::usage("--depth needs a number"))?;
             }
             other if other.starts_with("--") => return Err(unknown_flag(other)),
             other => pos.push(other.to_string()),
@@ -326,13 +527,14 @@ fn cmd_tree(args: &[String]) -> Result<ExitCode, String> {
         i += 1;
     }
     if pos.len() > 2 {
-        return Err(format!("unexpected argument `{}`", pos[2]));
+        return Err(unexpected_arg(&pos[2]));
     }
     if pos.len() < 2 {
-        return Err("tree needs <graph.json> <root>".into());
+        return Err(CliError::usage("tree needs <graph.json> <root>"));
     }
     let g = load_graph(&pos[0])?;
-    let root = node_id(&g, &pos[1]).ok_or_else(|| format!("no node matching `{}`", pos[1]))?;
+    let root = node_id(&g, &pos[1])
+        .ok_or_else(|| CliError::runtime(format!("no node matching '{}'", pos[1])))?;
     print!("{}", cnc_deps::to_tree(&g, root, depth));
     Ok(ExitCode::SUCCESS)
 }
@@ -341,15 +543,15 @@ fn cmd_tree(args: &[String]) -> Result<ExitCode, String> {
 // dot / mermaid
 // ---------------------------------------------------------------------------
 
-fn cmd_dot(args: &[String]) -> Result<ExitCode, String> {
+fn cmd_dot(args: &[String]) -> CliResult<ExitCode> {
     export_cmd(args, false)
 }
 
-fn cmd_mermaid(args: &[String]) -> Result<ExitCode, String> {
+fn cmd_mermaid(args: &[String]) -> CliResult<ExitCode> {
     export_cmd(args, true)
 }
 
-fn export_cmd(args: &[String], mermaid: bool) -> Result<ExitCode, String> {
+fn export_cmd(args: &[String], mermaid: bool) -> CliResult<ExitCode> {
     let mut pos = Vec::new();
     let mut kind: Option<EdgeKind> = None;
     let mut out: Option<String> = None;
@@ -369,10 +571,13 @@ fn export_cmd(args: &[String], mermaid: bool) -> Result<ExitCode, String> {
         i += 1;
     }
     if pos.len() > 1 {
-        return Err(format!("unexpected argument `{}`", pos[1]));
+        return Err(unexpected_arg(&pos[1]));
     }
     let Some(path) = pos.first() else {
-        return Err(format!("{} needs <graph.json>", if mermaid { "mermaid" } else { "dot" }));
+        return Err(CliError::usage(format!(
+            "{} needs <graph.json>",
+            if mermaid { "mermaid" } else { "dot" }
+        )));
     };
     let g = load_graph(path)?;
     let text = if mermaid {
@@ -395,23 +600,51 @@ mod tests {
     #[test]
     fn strict_parsing_errors_name_flag() {
         let e = cmd_scan(&args(&["--bogus"])).unwrap_err();
-        assert!(e.contains("--bogus"), "{e}");
+        assert_eq!(e.code, 2);
+        assert!(e.msg.contains("--bogus"), "{}", e.msg);
         let e = cmd_scan(&args(&[".", "--out"])).unwrap_err();
-        assert!(e.contains("--out"), "{e}");
+        assert_eq!(e.code, 2);
+        assert!(e.msg.contains("--out"), "{}", e.msg);
         let e = cmd_stats(&args(&["g.json", "extra"])).unwrap_err();
-        assert!(e.contains("extra"), "{e}");
+        assert_eq!(e.code, 2);
+        assert!(e.msg.contains("extra"), "{}", e.msg);
         let e = cmd_stats(&args(&["--bogus"])).unwrap_err();
-        assert!(e.contains("--bogus"), "{e}");
+        assert!(e.msg.contains("--bogus"), "{}", e.msg);
         let e = cmd_query(&args(&["g.json", "n", "extra"])).unwrap_err();
-        assert!(e.contains("extra"), "{e}");
+        assert!(e.msg.contains("extra"), "{}", e.msg);
         let e = cmd_query(&args(&["g.json", "n", "--path"])).unwrap_err();
-        assert!(e.contains("--path"), "{e}");
+        assert!(e.msg.contains("--path"), "{}", e.msg);
         let e = cmd_dot(&args(&["g.json", "--bogus"])).unwrap_err();
-        assert!(e.contains("--bogus"), "{e}");
+        assert!(e.msg.contains("--bogus"), "{}", e.msg);
         let e = cmd_dot(&args(&["g.json", "extra"])).unwrap_err();
-        assert!(e.contains("extra"), "{e}");
+        assert!(e.msg.contains("extra"), "{}", e.msg);
         let e = cmd_mermaid(&args(&["g.json", "--edge"])).unwrap_err();
-        assert!(e.contains("--edge"), "{e}");
+        assert!(e.msg.contains("--edge"), "{}", e.msg);
         assert_eq!(run(&args(&["stats", "--help"])).unwrap(), ExitCode::SUCCESS);
+        let e = run(&args(&[])).unwrap_err();
+        assert_eq!(e.code, 2);
+        let e = run(&args(&["boguscmd"])).unwrap_err();
+        assert_eq!(e.code, 2);
+        assert!(e.msg.contains("unknown command 'boguscmd'"), "{}", e.msg);
+    }
+
+    #[test]
+    fn json_builders_have_expected_keys() {
+        let mut g = Graph::default();
+        let a = g.add_node("a.mix", cnc_deps::NodeKind::Archive, "d");
+        let b = g.add_node("b.txt", cnc_deps::NodeKind::Other, "d2");
+        g.add_edge(a, b, EdgeKind::Contains, "contains");
+        let s = g.stats();
+        let j = stats_json(&s);
+        assert!(j.contains("\"nodes\": 2"), "{j}");
+        assert!(j.contains("\"edges\": 1"), "{j}");
+        assert!(j.contains("\"Archive\": 1"), "{j}");
+        assert!(j.contains("\"Contains\": 1"), "{j}");
+        let node = g.node(a).unwrap();
+        let q = query_json(&g, node, false, true, Some(Some(vec![a, b])));
+        assert!(q.contains("\"label\": \"a.mix\""), "{q}");
+        assert!(q.contains("\"deps\": ["), "{q}");
+        assert!(q.contains("\"edge\": \"contains\""), "{q}");
+        assert!(q.contains("\"path\": ["), "{q}");
     }
 }

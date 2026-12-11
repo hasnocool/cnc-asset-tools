@@ -2,8 +2,8 @@
 
 Asset tools for Command & Conquer Remastered Collection (Tiberian Dawn and
 Red Alert data), in Rust. Two CLIs and two winit GUIs plus shared format
-crates. Reuses the byte-faithful transpiled crates from
-`../CnCRemasteredRustMigration` where they exist (MIX crypto, CRC, palette),
+crates. Reuses the byte-faithful transpiled crates vendored under
+`crates/vendor/` (MIX crypto, CRC, palette, support) where they exist,
 and implements the formats that were still missing. LCW decompression uses a
 new bounds-checked decoder (`crates/lcw`) so malformed assets cannot crash the
 viewer (the transpiled decoder segfaulted on random input found by `--audit`).
@@ -29,14 +29,14 @@ Binaries (in `target/release/`):
 ## Format support
 
 Verified against the shipped Remastered install (25 GB, `Data/CNCDATA`) and
-OpenRA sample assets:
+OpenRA sample assets `[external, not reproducible here]`:
 
 | Format | Status | Evidence |
 |---|---|---|
 | MIX (classic + Remastered encrypted/digest) | read, extract, create (classic writer) | Header size is the data-section length (verified on all 131 classic archives); encrypted indexes decrypt with the game RSA key, start after the 8-byte-padded cipher region, and honour the trailing SHA-1 digest flag; nested archives parse in memory |
 | SHP (TD/RA) | decode + render | 265 real TD shapes decode; LCW, XOR-base and XOR-chain frames; OpenRA `afld.shp` renders |
-| AUD (chunked, IMA + Westwood ADPCM) | decode + WAV | Real TD `AUD.MIX` entry sample-identical to ffmpeg (1,059,486 samples) |
-| VQA v1/v2 (FORM/WVQA, pal8) | decode video + SND2 audio | `SIZZLE.VQA` (451 frames) and a TD movie (251 frames) pixel-identical to ffmpeg on sampled frames; decoded audio bit-identical (379,994 samples) |
+| AUD (chunked, IMA + Westwood ADPCM) | decode + WAV | Real TD `AUD.MIX` entry sample-identical to ffmpeg (1,059,486 samples) `[external, not reproducible here]` |
+| VQA v1/v2 (FORM/WVQA, pal8) | decode video + SND2 audio | `SIZZLE.VQA` (451 frames) and a TD movie (251 frames) pixel-identical to ffmpeg on sampled frames; decoded audio bit-identical (379,994 samples) `[external, not reproducible here]` |
 | WSA | decode + render | 9 real TD animations decode; frame-to-frame deltas coherent |
 | Remastered LORES1/HIRES1 payloads | decode as SHP | 22/22 entries decode: low/high-res pairs (32x24 / 64x48) and two 50x39 animations; trailing zero sentinels are accepted |
 | Terrain tilesets (TD C&C + Red Alert) | decode + map/atlas render | 24x24 indexed icons; TD `TEMPERAT.MIX` and RA nested template archives decode; RA map dims/icon map/land-type colour map parsed |
@@ -128,7 +128,7 @@ the panel at startup.
 `cncdepview graph.json --audit` decodes every unique media asset, videos
 included, with per-asset DEBUG diagnostics, and prints coverage plus failure
 reasons. Full Remastered install (TD+RA, nested encrypted archives, deduped):
-**4031/4384 unique assets decode (91.9%)**; 352 untyped binaries and 1 empty
+**4031/4384 unique assets decode (91.9%)** `[external, not reproducible here]`; 352 untyped binaries and 1 empty
 entry remain, all logged with head bytes and per-decoder reasons. LORES1/HIRES1
 payloads all decode as SHP; terrain tilesets decode via the tileset decoder.
 
@@ -155,8 +155,7 @@ crates/depgui    `cncdepview`
 
 ## Prerequisites
 
-This repo depends on sibling crates in `CnCRemasteredRustMigration`
-(`cnc_palette`, `cnc_crc`, `cnc_pkstraw`, `cnc_blwstraw`) via relative
-path dependencies (`../../../CnCRemasteredRustMigration/rust/...`).
-Clone that repo as a sibling directory (`~/Projects/CnCRemasteredRustMigration`)
-or builds will fail. These are not vendored.
+None beyond a Rust toolchain. The transpiled sibling crates
+(`cnc_palette`, `cnc_crc`, `cnc_pkstraw`, `cnc_blwstraw`, plus their shared
+`cnc_support`) are vendored under `crates/vendor/` and referenced by
+relative path dependencies, so a fresh clone of this repo alone builds.

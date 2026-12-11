@@ -1,6 +1,6 @@
 //! Root scanning: walk directories for `*.MIX`, build the graph.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use cnc_mix::{crc_name, MixArchive};
@@ -18,7 +18,8 @@ pub fn scan_root(root: &Path, opts: &ScanOptions) -> Result<Graph, DepError> {
         return Err(DepError::Io(format!("{} does not exist", root.display())));
     }
     let mut mix_files = Vec::new();
-    collect_mixes(root, &mut mix_files);
+    let mut visited = HashSet::new();
+    collect_mixes(root, &mut mix_files, &mut visited);
     mix_files.sort();
 
     let mut g = Graph::default();
@@ -83,7 +84,15 @@ pub fn scan_root(root: &Path, opts: &ScanOptions) -> Result<Graph, DepError> {
 Ok(g)
 }
 
-fn collect_mixes(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_mixes(dir: &Path, out: &mut Vec<PathBuf>, visited: &mut HashSet<PathBuf>) {
+    // Symlink-cycle guard: canonicalize once per directory and skip any
+    // directory already visited (a symlink loop would otherwise recurse
+    // until stack overflow). Fall back to the raw path if canonicalize
+    // fails; read_dir below then handles the error.
+    let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(key) {
+        return;
+    }
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         // Unreadable subdirectory: skip rather than fail the whole scan.
@@ -104,7 +113,7 @@ fn collect_mixes(dir: &Path, out: &mut Vec<PathBuf>) {
     }
     dirs.sort();
     for d in dirs {
-        collect_mixes(&d, out);
+        collect_mixes(&d, out, visited);
     }
 }
 
@@ -374,6 +383,38 @@ fn derive_palette_edges(
             if shape_stem == pal_stem || shape_stem.starts_with(&pal_stem) {
                 g.add_edge(*shape_node, *pal_node, EdgeKind::Palette, pal_name.clone());
             }
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_mixes_terminates_on_symlink_loop() {
+        #[cfg(unix)]
+        {
+            let root = std::env::temp_dir().join(format!(
+                "cnc_deps_scan_loop_{}_{}",
+                std::process::id(),
+                "collect_mixes_terminates_on_symlink_loop"
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let sub = root.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(root.join("a.MIX"), b"").unwrap();
+            std::fs::write(sub.join("b.MIX"), b"").unwrap();
+            std::os::unix::fs::symlink(&root, sub.join("loop")).unwrap();
+            std::os::unix::fs::symlink(&sub, root.join("again")).unwrap();
+
+            let mut out = Vec::new();
+            let mut visited = HashSet::new();
+            collect_mixes(&root, &mut out, &mut visited);
+
+            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(out.len(), 2, "each MIX found once despite loops: {out:?}");
         }
     }
 }

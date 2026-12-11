@@ -1,4 +1,4 @@
-use super::{Image, ImageError};
+use super::{checked_byte_len, checked_pixel_count, checked_rgba_len, Image, ImageError};
 use std::io::Write;
 use std::path::Path;
 
@@ -24,6 +24,10 @@ pub fn read(bytes: &[u8]) -> Result<Image, ImageError> {
     let pixel_depth = bytes[16];
     let desc = bytes[17];
     let bottom_origin = (desc & 0x20) != 0;
+
+    // Reject over-cap dimensions before any allocation from header fields.
+    let pixel_total = checked_pixel_count(width, height)?;
+    let rgba_len = checked_rgba_len(width, height)?;
 
     let rle = matches!(img_type, 9 | 10 | 11);
     let base_type = match img_type {
@@ -102,9 +106,8 @@ pub fn read(bytes: &[u8]) -> Result<Image, ImageError> {
         _ => unreachable!(),
     };
 
-    let pixel_total = width as usize * height as usize;
     // Decode the raw byte stream (RLE or raw) into a flat pixel byte buffer.
-    let mut raw = vec![0u8; pixel_total * pixel_bytes];
+    let mut raw = vec![0u8; checked_byte_len(pixel_total, pixel_bytes)?];
     let mut out = 0usize;
     if rle {
         while out < pixel_total {
@@ -145,14 +148,14 @@ pub fn read(bytes: &[u8]) -> Result<Image, ImageError> {
             }
         }
     } else {
-        let need = pixel_total * pixel_bytes;
+        let need = checked_byte_len(pixel_total, pixel_bytes)?;
         if pos + need > bytes.len() {
             return Err(ImageError::Truncated);
         }
         raw.copy_from_slice(&bytes[pos..pos + need]);
     }
 
-    let mut rgba = vec![0u8; pixel_total * 4];
+    let mut rgba = vec![0u8; rgba_len];
     for i in 0..pixel_total {
         let src = i * pixel_bytes;
         let (r, g, b, a) = match base_type {

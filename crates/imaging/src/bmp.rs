@@ -1,4 +1,4 @@
-use super::{Image, ImageError};
+use super::{checked_rgba_len, Image, ImageError};
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -37,7 +37,8 @@ pub fn read_bmp(bytes: &[u8]) -> Result<Image, ImageError> {
     let height_u = height.unsigned_abs() as u32;
     let bpp = bits_per_pixel as usize;
 
-    let mut rgba = vec![0u8; (width_u * height_u * 4) as usize];
+    let rgba_len = checked_rgba_len(width_u, height_u)?;
+    let mut rgba = vec![0u8; rgba_len];
 
     match bpp {
         8 => {

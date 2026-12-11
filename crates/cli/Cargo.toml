@@ -16,4 +16,4 @@ cnc-shp = { path = "../shp" }
 cnc-mix = { path = "../mix" }
 cnc-aud = { path = "../aud" }
 cnc-vqa = { path = "../vqa" }
-cnc_palette = { path = "../../../CnCRemasteredRustMigration/rust/cnc_palette" }
+cnc-deps = { path = "../deps" }

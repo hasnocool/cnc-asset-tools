@@ -799,15 +799,7 @@ fn tileset_media(
             ", TD atlas".to_string()
         }
     ));
-    let pal = best_palette(graph, idx).unwrap_or_else(|| {
-        let mut p = [0u8; 768];
-        for i in 0..256 {
-            p[i * 3] = i as u8;
-            p[i * 3 + 1] = i as u8;
-            p[i * 3 + 2] = i as u8;
-        }
-        p
-    });
+    let pal = best_palette(graph, idx).unwrap_or_else(cnc_imaging::grayscale_palette);
     let img = ts.render(&pal)?;
     meta.push(format!("size: {}x{}", img.width, img.height));
     Some(Media::Image(img))
@@ -933,7 +925,28 @@ fn decode(
     let bytes = load_bytes(graph, idx)?;
     meta.push(format!("bytes: {}", bytes.len()));
     diag(diags, Level::Debug, format!("bytes: {}, first: {}", bytes.len(), hex_head(&bytes, 16)));
-    let primary: Result<Media, String> = match node.kind {
+    // Untyped nodes get one canonical sniff for the initial dispatch;
+    // typed nodes keep their graph kind. The try-each-decoder fallback
+    // below still runs on any primary failure.
+    let effective_kind = match node.kind {
+        NodeKind::Entry | NodeKind::Other | NodeKind::IniSection | NodeKind::IniKey => {
+            match cnc_deps::detect_kind(&node.label, &bytes) {
+                NodeKind::Entry | NodeKind::Other | NodeKind::IniSection | NodeKind::IniKey => {
+                    node.kind
+                }
+                detected => detected,
+            }
+        }
+        k => k,
+    };
+    if effective_kind != node.kind {
+        diag(
+            diags,
+            Level::Debug,
+            format!("sniffed kind {effective_kind:?} (node kind {:?})", node.kind),
+        );
+    }
+    let primary = match effective_kind {
         NodeKind::Archive => archive_media(&bytes, meta, diags),
         NodeKind::Palette => palette_media(&bytes),
         NodeKind::Shape => match cnc_shp::decode(&bytes) {

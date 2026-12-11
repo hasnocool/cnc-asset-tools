@@ -27,6 +27,35 @@
 use cnc_imaging::Image;
 
 const MAX_VECTORS: usize = 0x10000;
+
+/// Total decoded-pixel budget across all frames (256M pixels). Per-frame
+/// pixels are capped separately at 16M; this bounds whole-animation memory
+/// for VQA, WSA, and SHP-style frame accumulation.
+pub const MAX_TOTAL_PIXELS: u64 = 268_435_456;
+
+fn check_total_budget(frames: usize, pixels: usize) -> Result<(), VqaError> {
+    let total = (frames as u64).checked_mul(pixels as u64).ok_or_else(|| {
+        VqaError::Unsupported("total decoded pixels overflow".into())
+    })?;
+    if total > MAX_TOTAL_PIXELS {
+        return Err(VqaError::Unsupported(format!(
+            "total decoded {total} pixels exceeds {MAX_TOTAL_PIXELS}"
+        )));
+    }
+    Ok(())
+}
+
+fn add_frame_pixels(total: u64, frame_pixels: usize) -> Result<u64, VqaError> {
+    let next = total
+        .checked_add(frame_pixels as u64)
+        .ok_or_else(|| VqaError::Unsupported("total decoded pixels overflow".into()))?;
+    if next > MAX_TOTAL_PIXELS {
+        return Err(VqaError::Unsupported(format!(
+            "total decoded {next} pixels exceeds {MAX_TOTAL_PIXELS}"
+        )));
+    }
+    Ok(next)
+}
 const FORMAT80_STEP_LIMIT: usize = 1 << 22;
 
 #[derive(Debug)]
@@ -113,6 +142,7 @@ struct VqaState {
     decode_buffer: Vec<u8>,
     palette: Option<[u8; 768]>,
     fps: f64,
+    total_pixels: u64,
 }
 
 impl VqaState {
@@ -174,6 +204,7 @@ impl VqaState {
             ],
             palette: None,
             fps,
+            total_pixels: 0,
         })
     }
 
@@ -221,6 +252,7 @@ impl VqaState {
             } else {
                 continue;
             }
+            self.total_pixels = add_frame_pixels(self.total_pixels, self.width * self.height)?;
             let frame = self.render_frame()?;
             frame_palettes.push(self.palette);
             frames.push(frame);
@@ -604,6 +636,7 @@ pub fn decode_wsa(bytes: &[u8]) -> Result<Animation, VqaError> {
             "frame {width}x{height} exceeds 16M pixels"
         )));
     }
+    check_total_budget(frames, width * height)?;
     let table = 14usize;
     let n_offsets = frames + 2;
     if table + n_offsets * 4 > bytes.len() {
@@ -750,3 +783,40 @@ fn xor_delta(src: &[u8], dest: &mut [u8]) -> Result<(), VqaError> {
 
 // Unused but kept for the documented vector bound.
 const _: usize = MAX_VECTORS;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn total_budget_helpers_bound() {
+        assert!(check_total_budget(16, 16_000_000).is_ok());
+        assert!(matches!(
+            check_total_budget(17, 16_000_000),
+            Err(VqaError::Unsupported(_))
+        ));
+        assert_eq!(add_frame_pixels(0, 16_000_000).unwrap(), 16_000_000);
+        assert_eq!(
+            add_frame_pixels(MAX_TOTAL_PIXELS - 1, 1).unwrap(),
+            MAX_TOTAL_PIXELS
+        );
+        assert!(matches!(
+            add_frame_pixels(MAX_TOTAL_PIXELS, 1),
+            Err(VqaError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn wsa_many_large_frames_rejected_without_decoding() {
+        // 17 frames x 16M pixels = 272M > 256M budget. Header+table only.
+        let frames = 17u16;
+        let mut bytes = vec![0u8; 14 + (frames as usize + 2) * 4];
+        bytes[0..2].copy_from_slice(&frames.to_le_bytes());
+        bytes[6..8].copy_from_slice(&4000u16.to_le_bytes());
+        bytes[8..10].copy_from_slice(&4000u16.to_le_bytes());
+        assert!(matches!(
+            decode_wsa(&bytes),
+            Err(VqaError::Unsupported(_))
+        ));
+    }
+}

@@ -15,5 +15,6 @@ cnc-shp = { path = "../shp" }
 cnc-mix = { path = "../mix" }
 cnc-aud = { path = "../aud" }
 cnc-vqa = { path = "../vqa" }
+cnc-deps = { path = "../deps" }
 winit = "0.30"
 softbuffer = "0.4"

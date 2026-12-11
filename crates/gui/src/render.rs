@@ -14,6 +14,9 @@ pub struct Canvas {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u32>,
+    /// Integer glyph scale (1 = native 8x8, 2 = 16x16 blocks). Synced from
+    /// `Layout::scale` by the draw functions.
+    pub scale: u32,
 }
 
 impl Canvas {
@@ -21,6 +24,7 @@ impl Canvas {
         Canvas {
             width: width.max(1),
             height: height.max(1),
+            scale: 1,
             pixels: vec![0; width.max(1) * height.max(1)],
         }
     }
@@ -61,24 +65,34 @@ impl Canvas {
     }
 
     pub fn text(&mut self, x: i64, y: i64, s: &str, color: u32) {
+        let scale = self.scale.max(1) as i64;
         let mut cx = x;
         for ch in s.bytes() {
             let g = font::glyph(ch);
             for (row, &bits) in g.iter().enumerate() {
                 for bit in 0..8 {
                     if bits & (0x80 >> bit) != 0 {
-                        self.px(cx + bit as i64, y + row as i64, color);
+                        for dy in 0..scale {
+                            for dx in 0..scale {
+                                self.px(cx + bit as i64 * scale + dx, y + row as i64 * scale + dy, color);
+                            }
+                        }
                     }
                 }
             }
-            cx += font::GLYPH_W as i64;
+            cx += font::GLYPH_W as i64 * scale;
         }
     }
 
     pub fn text_size(s: &str) -> (i64, i64) {
+        Self::text_size_scaled(s, 1)
+    }
+
+    pub fn text_size_scaled(s: &str, scale: u32) -> (i64, i64) {
+        let scale = normalize_font_scale(scale) as i64;
         (
-            s.len() as i64 * font::GLYPH_W as i64,
-            font::GLYPH_H as i64,
+            s.len() as i64 * font::GLYPH_W as i64 * scale,
+            font::GLYPH_H as i64 * scale,
         )
     }
 
@@ -180,6 +194,23 @@ impl Canvas {
     }
 }
 
+/// Normalize a requested font scale to the supported integer range 1..=2.
+pub fn normalize_font_scale(scale: u32) -> u32 {
+    if scale == 0 { 1 } else { scale.min(2) }
+}
+
+/// Scaled text metrics derived from the native glyph size:
+/// `(glyph_w, glyph_h, row_h, top_h)` at the given integer scale.
+/// Scale 1 is identical to the historical constants.
+pub fn scaled_metrics(scale: u32) -> (i64, i64, i64, i64) {
+    let s = normalize_font_scale(scale) as i64;
+    let glyph_w = font::GLYPH_W as i64 * s;
+    let glyph_h = font::GLYPH_H as i64 * s;
+    let row_h = glyph_h + 2;
+    let top_h = 2 * row_h;
+    (glyph_w, glyph_h, row_h, top_h)
+}
+
 /// Layout geometry.
 pub struct Layout {
     pub width: i64,
@@ -194,19 +225,30 @@ pub struct Layout {
     pub prev_y: i64,
     pub prev_w: i64,
     pub prev_h: i64,
+    /// Integer font scale (1 or 2); all text metrics derive from it.
+    pub scale: u32,
+    pub glyph_w: i64,
+    pub glyph_h: i64,
+    pub row_h: i64,
 }
 
+/// Row height at 1x scale. Scaled layouts use `Layout::row_h`.
 pub const ROW_H: i64 = font::GLYPH_H as i64 + 2;
 
 impl Layout {
     pub fn new(width: i64, height: i64) -> Layout {
-        let top_h = 2 * (font::GLYPH_H as i64 + 2);
+        Self::new_with_scale(width, height, 1)
+    }
+
+    pub fn new_with_scale(width: i64, height: i64, scale: u32) -> Layout {
+        let scale = normalize_font_scale(scale);
+        let (glyph_w, glyph_h, row_h, top_h) = scaled_metrics(scale);
         let list_w = (width / 3).clamp(160, 400);
         let list_x = 0;
         let list_y = top_h;
         let list_h = height - top_h;
-        let rows_w = ((list_w - 8) / font::GLYPH_W as i64).max(8) as usize;
-        let rows_h = ((list_h - 4) / ROW_H).max(1) as usize;
+        let rows_w = ((list_w - 8) / glyph_w).max(8) as usize;
+        let rows_h = ((list_h - 4) / row_h).max(1) as usize;
         Layout {
             width,
             height,
@@ -220,6 +262,10 @@ impl Layout {
             prev_y: top_h as i64 + 4,
             prev_w: (width - list_w - 8).max(1),
             prev_h: (height - top_h - 8).max(1),
+            scale,
+            glyph_w,
+            glyph_h,
+            row_h,
         }
     }
 }
@@ -235,10 +281,11 @@ pub const COLOR_BORDER: u32 = rgb(70, 70, 80);
 
 /// Draw top status lines.
 pub fn draw_status(canvas: &mut Canvas, layout: &Layout, lines: [&str; 2]) {
+    canvas.scale = layout.scale;
     canvas.rect_fill(0, 0, layout.width, layout.top_h, COLOR_TOP);
     canvas.hline(0, layout.width, layout.top_h, COLOR_BORDER);
     canvas.text(4, 2, lines[0], COLOR_TEXT);
-    canvas.text(4, font::GLYPH_H as i64 + 4, lines[1], COLOR_DIM);
+    canvas.text(4, layout.glyph_h + 4, lines[1], COLOR_DIM);
 }
 
 /// Draw the left list panel with the given scroll offset.
@@ -249,6 +296,7 @@ pub fn draw_list(
     selected: usize,
     offset: usize,
 ) {
+    canvas.scale = layout.scale;
     canvas.rect_fill(layout.list_x, layout.list_y, layout.list_w, layout.height - layout.list_y, COLOR_BG);
     canvas.vline(layout.list_w, layout.list_y, layout.height, COLOR_BORDER);
     if entries.is_empty() {
@@ -263,10 +311,10 @@ pub fn draw_list(
         .take(max_rows)
         .map(|(i, e)| (i - offset, i, e))
     {
-        let y = layout.list_y + 2 + vi as i64 * ROW_H;
+        let y = layout.list_y + 2 + vi as i64 * layout.row_h;
         let sel = idx == selected;
         if sel {
-            canvas.rect_fill(layout.list_x + 1, y - 1, layout.list_w - 2, ROW_H as i64, COLOR_SEL);
+            canvas.rect_fill(layout.list_x + 1, y - 1, layout.list_w - 2, layout.row_h, COLOR_SEL);
         }
         let kind_tag = if entry.mix_id.is_some() && entry.kind == AssetKind::Unknown {
             "?".to_string()
@@ -290,6 +338,7 @@ fn truncate_to_width(s: &str, max_chars: usize) -> String {
 
 /// Draw the preview panel border and the content.
 pub fn draw_preview(canvas: &mut Canvas, layout: &Layout, content: Option<&Content>) {
+    canvas.scale = layout.scale;
     canvas.rect_fill(
         layout.prev_x - 2,
         layout.prev_y - 2,
@@ -301,7 +350,7 @@ pub fn draw_preview(canvas: &mut Canvas, layout: &Layout, content: Option<&Conte
     let content = match content {
         Some(c) => c,
         None => {
-            canvas.text(layout.prev_x + 8, layout.prev_y + 8, "no file loaded", COLOR_DIM);
+            canvas.text(layout.prev_x + 8, layout.prev_y + 8, "no file loaded - drop a file on the window", COLOR_DIM);
             return;
         }
     };
@@ -461,5 +510,39 @@ mod tests {
         assert!(l.list_h_rows >= 1);
         assert!(l.prev_w > 0 && l.prev_h > 0);
         assert!(l.list_w >= 160);
+    }
+
+    #[test]
+    fn scaled_metrics_and_layout() {
+        assert_eq!(scaled_metrics(1), (8, 8, ROW_H, 2 * ROW_H));
+        assert_eq!(scaled_metrics(2), (16, 16, 18, 36));
+        assert_eq!(normalize_font_scale(0), 1);
+        assert_eq!(normalize_font_scale(9), 2);
+        let l1 = Layout::new(1024, 640);
+        let l2 = Layout::new_with_scale(1024, 640, 2);
+        assert_eq!(l1.scale, 1);
+        assert_eq!(l1.row_h, ROW_H);
+        assert_eq!(l1.top_h, 2 * ROW_H);
+        assert_eq!(l2.scale, 2);
+        assert_eq!(l2.glyph_w, 16);
+        assert_eq!(l2.row_h, 18);
+        assert_eq!(l2.top_h, 36);
+        assert!(l1.list_w_rows > l2.list_w_rows);
+        assert!(l1.list_h_rows > l2.list_h_rows);
+    }
+
+    #[test]
+    fn scaled_text_draws_four_times_pixels() {
+        let mut c1 = Canvas::new(80, 40);
+        c1.text(0, 0, "A", COLOR_TEXT);
+        let n1 = c1.pixels.iter().filter(|&&p| p == COLOR_TEXT).count();
+        let mut c2 = Canvas::new(80, 40);
+        c2.scale = 2;
+        c2.text(0, 0, "A", COLOR_TEXT);
+        let n2 = c2.pixels.iter().filter(|&&p| p == COLOR_TEXT).count();
+        assert!(n1 > 0);
+        assert_eq!(n2, n1 * 4);
+        assert_eq!(Canvas::text_size_scaled("Hi", 2), (32, 16));
+        assert_eq!(Canvas::text_size("Hi"), (16, 8));
     }
 }

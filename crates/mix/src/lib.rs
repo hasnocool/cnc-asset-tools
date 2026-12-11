@@ -87,9 +87,10 @@ impl MixArchive {
     /// Open a MIX archive file.
     ///
     /// Parses both classic (6-byte) and newer (10-byte, digest/encrypted
-    /// flags) headers natively against the spec. An encrypted index cannot
-    /// be read without the game's key exchange, so `MixError::Encrypted` is
-    /// returned for it rather than silently mis-parsed.
+    /// flags) headers natively against the spec. Encrypted newer indexes
+    /// are decrypted with the game's RSA key plus the vendored
+    /// `cnc_pkstraw`/`cnc_blwstraw` wire code; `MixError::Encrypted` is
+    /// returned only when that key exchange fails.
     pub fn open(path: &Path) -> Result<Self, MixError> {
         let data = std::fs::read(path).map_err(MixError::Io)?;
         if data.is_empty() {

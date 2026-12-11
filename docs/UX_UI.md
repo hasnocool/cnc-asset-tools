@@ -16,16 +16,20 @@ document (entry files in the inventory table, plus `crates/gui/src/render.rs`,
 Anything not in code is marked `PROPOSED` inside the mockup or its section.
 Do not treat a `PROPOSED` element as implemented.
 
-Exit-code summary (from code, differs per binary — do not unify in mockups):
+Exit-code summary (from code; all binaries converged on 0/1/2):
 
-- `cncassets`: 0 success, 1 error with `cncassets: {msg}` on stderr.
-- `cncdeps`: 0 success, 1 error with `error: {e}` on stderr; no arguments
-  prints usage and exits 2.
-- `cncdepview`: GUI exits via `q` / Esc / window close; headless modes print
-  to stdout/stderr (see its terminal mockup). No `--help` handling in code.
-- `cncviewer`: `--help`/`-h` prints usage and returns; a second positional
-  argument prints `unexpected argument: {other}` and exits 2; event-loop
-  failure exits 1.
+- `cncassets`: 0 success, 1 runtime error, 2 usage error; errors print
+  `cncassets: {msg}` to stderr (usage errors included).
+- `cncdeps`: 0 success, 1 runtime error, 2 usage error; errors print
+  `error: {e}` to stderr; no arguments prints usage to stderr and exits 2.
+- `cncdepview`: 0 success (including `--help`/`-h` usage print and GUI quit
+  via `q` / Esc / window close), 1 runtime error, 2 usage error; errors
+  print `cncdepview: {msg}` to stderr. With no path, the window is created
+  first, then `cncdepview: give a graph JSON or asset root` prints to
+  stderr and the event loop exits 0.
+- `cncviewer`: 0 success (`--help`/`-h` prints usage and returns), 1
+  runtime/event-loop failure, 2 usage error (a second positional argument
+  prints `unexpected argument: {other}`).
 
 ## Inventory
 
@@ -72,8 +76,8 @@ user-facing surface of their own; they appear only through the binaries.
 
 Binary: `cncassets` (`crates/cli/src/main.rs`, crate `cnc-asset-tools`).
 Hand-rolled parsing, no clap. `help`, `--help`, and `-h` print usage to
-stdout and exit 0. No arguments prints usage as an error (exit 1). Unknown
-command prints `unknown command '{other}'` plus usage on stderr, exit 1.
+stdout and exit 0. No arguments prints usage as an error (exit 2). Unknown
+command prints `unknown command '{other}'` plus usage on stderr, exit 2.
 Every error is prefixed `cncassets: ` on stderr. Palette fallback (code
 doc comment): `--palette <file>` reads a raw 768-byte palette; an embedded
 palette wins; with neither, a grayscale ramp (index i -> RGB (i,i,i)) is
@@ -86,20 +90,45 @@ used. VQA audio is written at 22050 Hz mono.
 | $ cncassets --help                                                                                                   |
 | usage:                                                                                                               |
 |   cncassets discover [--json]                                                                                        |
-|   cncassets inspect <file>                                                                                           |
-|   cncassets mix list <archive>                                                                                       |
-|   cncassets mix find <archive> <name>                                                                                |
+|   cncassets inspect [--json] <file>                                                                                  |
+|   cncassets mix list [--json] <archive>                                                                              |
+|   cncassets mix find [--json] <archive> <name>                                                                       |
 |   cncassets mix extract <archive> <outdir> [--name <n>]...                                                           |
 |   cncassets mix create <archive> <file>...                                                                           |
-|   cncassets shp info <file>                                                                                          |
-|   cncassets shp render <file> [--frame N|--all] [--palette <pal>] <out.png|outdir>                                   |
-|   cncassets aud info <file>                                                                                          |
+|   cncassets shp info [--json] <file>                                                                                 |
+|   cncassets shp render <file> [--frame N=0|--all] [--palette <pal>] <out.png|outdir>                                 |
+|   cncassets aud info [--json] <file>                                                                                 |
 |   cncassets aud decode <file> <out.wav>                                                                              |
-|   cncassets vqa info <file>                                                                                          |
+|   cncassets vqa info [--json] <file>                                                                                 |
 |   cncassets vqa decode <file> <outdir> [--palette <pal>] [--audio <out.wav>]                                         |
 |   cncassets wsa decode <file> [--palette <pal>] <outdir>                                                             |
-|   cncassets img info <file>                                                                                          |
+|   cncassets img info [--json] <file>                                                                                 |
 |   cncassets img convert <in> <out.{png,tga,bmp,ppm}>                                                                 |
+|                                                                                                                      |
+| notes:                                                                                                               |
+|   palette: shp render / vqa decode / wsa decode use --palette <pal> if given,                                        |
+|   else embedded palette if present, else grayscale ramp (stderr note).                                               |
+|   discover with no install found exits 0 (text guidance; --json: "install": null).                                   |
+|   mix extract --name is reduced to its final file-name component; writes stay in <outdir>.                           |
+|   errors: `cncassets: {msg}` on stderr.                                                                              |
+|   exit codes: 0 success, 1 runtime error, 2 usage error.                                                             |
+|                                                                                                                      |
+| examples:                                                                                                            |
+|   cncassets discover                                                                                                 |
+|   cncassets inspect game.mix                                                                                         |
+|   cncassets mix list game.mix                                                                                        |
+|   cncassets mix find game.mix audio.aud                                                                              |
+|   cncassets mix extract game.mix out --name audio.aud                                                                |
+|   cncassets mix create out.mix file.txt                                                                              |
+|   cncassets shp info unit.shp                                                                                        |
+|   cncassets shp render unit.shp --frame 0 unit.png                                                                   |
+|   cncassets aud info horn.aud                                                                                        |
+|   cncassets aud decode horn.aud horn.wav                                                                             |
+|   cncassets vqa info intro.vqa                                                                                       |
+|   cncassets vqa decode intro.vqa frames                                                                              |
+|   cncassets wsa decode intro.wsa frames                                                                              |
+|   cncassets img info icon.pcx                                                                                        |
+|   cncassets img convert icon.pcx icon.png                                                                            |
 | $ echo $?                                                                                                            |
 | 0                                                                                                                    |
 | ... future commands ...                                                                                              |
@@ -223,7 +252,7 @@ with an install but no mixes it prints `  (no .MIX files found)`.
 Binary: `cncdeps` (`crates/depcli/src/main.rs`, crate `cnc-dep-tools`).
 Commands: `scan`, `stats`, `query`, `tree`, `dot`, `mermaid`. `-h`,
 `--help`, and `help` print usage and exit 0. No arguments prints usage and
-exits 2. Unknown command: `unknown command \`{other}\` (try --help)`, exit 1.
+exits 2 (usage on stderr). Unknown command: `unknown command '{other}' (try --help)`, exit 2.
 All errors are prefixed `error: ` on stderr. Edge kinds accepted by
 `--edge`: `contains|references|palette|audio|video|remap` (AGENTS.md
 contract; `parse_edge_kind` in code). `dot`/`mermaid` print to stdout, or
@@ -235,12 +264,24 @@ to `--out <file>` with no stdout text.
 +----------------------------------------------------------------------------------------------------------------------+
 | $ cncdeps --help                                                                                                     |
 | usage:                                                                                                               |
-|   cncdeps scan <root> [--no-ini] [--max-entries N] [--out graph.json]                                                |
-|   cncdeps stats <graph.json>                                                                                         |
-|   cncdeps query <graph.json> <node-label-or-id> [--refs] [--deps] [--path <target>]                                  |
-|   cncdeps tree <graph.json> <root> [--depth N]                                                                       |
-|   cncdeps dot <graph.json> [--edge KIND] [--out file]                                                                |
+|   cncdeps scan <root> [--no-ini] [--max-entries N=100000] [--out graph.json]                                         |
+|   cncdeps stats [--json] <graph.json>                                                                                |
+|   cncdeps query [--json] <graph.json> <node-label-or-id> [--refs] [--deps] [--path <target>]                         |
+|   cncdeps tree <graph.json> <root> [--depth N=5]                                                                     |
+|   cncdeps dot <graph.json> [--edge contains|references|palette|audio|video|remap] [--out file]                       |
 |   cncdeps mermaid <graph.json> [--edge KIND] [--out file]                                                            |
+|                                                                                                                      |
+| notes:                                                                                                               |
+|   errors: `error: {msg}` on stderr.                                                                                  |
+|   exit codes: 0 success, 1 runtime error, 2 usage error.                                                             |
+|                                                                                                                      |
+| examples:                                                                                                            |
+|   cncdeps scan /path/to/install --out graph.json                                                                     |
+|   cncdeps stats graph.json                                                                                           |
+|   cncdeps query graph.json conquer.mix --deps                                                                        |
+|   cncdeps tree graph.json conquer.mix --depth 5                                                                      |
+|   cncdeps dot graph.json --out graph.dot                                                                             |
+|   cncdeps mermaid graph.json --out graph.mmd                                                                         |
 | $ echo $?                                                                                                            |
 | 0                                                                                                                    |
 | ... future commands ...                                                                                              |
@@ -330,7 +371,7 @@ Edge kinds: Contains, References, Palette, Audio, Video, Remap.
 | $ cncdeps tree graph.json NOPE                                                                                       |
 | error: no node matching `NOPE`                                                                                       |
 | $ cncdeps dot graph.json --edge bogus                                                                                |
-| error: unknown edge kind `bogus` (representative; verify parse_edge_kind)                                            |
+| error: unknown edge kind 'bogus' (contains|references|palette|audio|video|remap)                                     |
 | $ cncdeps scan /nonexistent --max-entries abc                                                                        |
 | error: --max-entries needs a number                                                                                  |
 | ... future error lines ...                                                                                           |
@@ -338,9 +379,8 @@ Edge kinds: Contains, References, Palette, Audio, Video, Remap.
 +----------------------------------------------------------------------------------------------------------------------+
 ```
 
-Note: the `--edge bogus` wording above is representative; the exact
-`parse_edge_kind` error string was not quoted verbatim in this pass.
-Verify against `crates/depcli/src/main.rs` before relying on it.
+Note: the `--edge bogus` line above is verbatim from `parse_edge_kind`
+(`crates/depcli/src/main.rs`); it is a usage error, exit 2.
 
 ## cncdepview (GUI)
 
@@ -350,29 +390,42 @@ winit + softbuffer. Window title: `cncdepview — {path}`, or
 given. Initial inner size 1200x800 logical pixels. Argument is a graph
 JSON (`.json`) or an asset root directory (scanned synchronously; prints
 `scanning {path} ...` to stderr first). A dropped file at runtime reloads
-the graph. There is no `--help` handling in code.
+the graph. `--help`/`-h` prints usage to stdout and exits 0. With no
+path, the window is created first; then `cncdepview: give a graph JSON
+or asset root` prints to stderr and the event loop exits 0 (window flash,
+exit 0).
 
 On-screen text (all from `draw_view` in code):
 
-- Header line 1: `{nodes} nodes / {edges} edges   filter: {filter}   layout: {layered|spring}   {status}`
+- Header line 1: `{nodes} nodes / {edges} edges   filter: {filter}   kind: {kind}   layout: {layered|spring}   {status}`
   where `{filter}` is `all` or an edge name (`contains`, `references`,
-  `palette`, `audio`, `video`, `remap`).
+  `palette`, `audio`, `video`, `remap`), and `{kind}` is `all` or a node
+  kind name (`Archive`, `Entry`, ...).
 - Selected lines (only when a node is selected): `{Kind:?}  {label}` then
-  the node detail truncated to 140 chars.
+  the node detail wrapped over up to 2 lines (160 columns max).
 - Search line (only while searching): `search: {query}`.
-- Footer line (always): `q quit  arrows pan  +/- zoom  t/g layout  f focus  n next archive
-  p play  x export  k filter  / search  h legend`
+- Footer lines (always, two lines, clipped to window width):
+  `q quit  arrows/WASD pan  +/- zoom  drag pan  wheel zoom  click select`
+  `t layered  g spring  f focus  n next-arch  p play`
+  and
+  `x export  k/K edge-filter  j kind-filter  / search (Enter next, Bksp del,`
+  `Esc cancel)  r reset  l log  h legend  Esc clear/quit`
 
-Keybindings (from `handle_key` in code): `q` quit (exit 0); arrows and
+Keybindings (from `handle_key` in code; letter bindings are
+case-insensitive except `K`): `q` quit (exit 0); arrows and
 `WASD` pan; `+`/`=` and `-` zoom (also mouse wheel, clamped 0.1 to 4.0);
 left-drag pan, click select; `f` toggle focus one-hop neighbourhood;
-`t` layered layout, `g` spring layout; `k` cycle edge filter
+`t` layered layout, `g` spring layout; `k` cycle edge filter forward
 (all -> contains -> references -> palette -> audio -> video -> remap ->
-all); `/` search (type, Enter = next match and repeat while searching, Esc = cancel and clear);
-`r` reset view (clears focus, selection, preview); `n`/`N` next archive;
-`p`/`P` play/pause preview media; `x`/`X` export preview still to
-`cncdepview_preview.png`; `l`/`L` toggle log panel; `h`/`H` toggle legend; Esc quits when not
-searching (window-event handler), cancels search when searching.
+all), Shift+`K` cycle edge filter in reverse; `j` cycle node-kind filter
+(all -> Archive -> Entry -> IniSection -> IniKey -> Image -> Shape ->
+Audio -> Video -> Palette -> Other -> all; non-matching nodes are dimmed
+and their edges hidden); `/` search (type, Enter = next match and repeat while searching, Esc = cancel and clear);
+`r` reset view (clears focus, selection, preview); `n` next archive;
+`p` play/pause preview media; `x` export preview still to
+`cncdepview_preview.png`; `l` toggle log panel; `h` toggle legend; Esc
+clears search, then preview, then log panel, and quits only when nothing
+is left to clear (single handling site in `handle_key`).
 
 Default state: layered layout, filter `all`, no selection — unless the
 graph has more than 200 nodes, in which case focus starts on the first
@@ -381,17 +434,25 @@ collapse into one synthetic group node labelled `{Kind} x{N}` (expand cap
 300 members; click the group to expand/collapse). Node labels are drawn
 only for archives at zoom > 0.35, for the selected/hovered node, or for
 all visible nodes at zoom > 0.5 when at most 600 nodes are visible;
-labels truncate to 16 chars. Selected node gets a white outline.
+labels truncate to 32 chars. Hovering a node also draws a tooltip near it
+with the full `{Kind}  {label}` plus up to 2 wrapped detail lines, at any
+zoom. Selected node gets a white outline.
 
 Legend: code draws an on-screen legend panel in the top-right corner
 (left of the preview panel when one is open), toggled with `h`. It lists
 every node kind with a `node_color` swatch and text label, and every edge
-kind with an `edge_color` line sample and text label. Node colours:
-Archive `#897BFF`, Entry `#6E7688`, IniSection `#9C8CFF`, IniKey `#B07CFF`,
+kind with an `edge_color` line sample (drawn with the same dash pattern
+as graph edges) and text label. Node colours:
+Archive `#897BFF`, Entry `#7E889C`, IniSection `#9C8CFF`, IniKey `#B07CFF`,
 Image `#2ECC71`, Shape `#5DADE2`, Audio `#FFB86C`, Video `#E06CCC`,
-Palette `#FFE06C`, Other `#888888`. Edge colours: Contains `#555566`,
-References `#8A8AA0`, Palette `#FFE06C`, Audio `#FFB86C`, Video `#E06CCC`,
-Remap `#66DD88`. The legend rows in the mockups below remain doc
+Palette `#FFE06C`, Other `#888888`. Node label text is black or white,
+whichever gives higher WCAG contrast against the node colour (all kinds
+>= 4.5:1). Edge colours: Contains `#9A9AB8`, References `#8A8AA0`,
+Palette `#FFE06C`, Audio `#FFB86C`, Video `#E06CCC`, Remap `#66DD88`
+(all >= 3:1 against the `#101018` background; Contains >= 4.5:1). Edge
+dash patterns differ per kind (Contains solid, References dashed,
+Palette short dashes, Audio dash-dot, Video short dashes, Remap long
+dashes) so kinds stay separable without colour. The legend rows in the mockups below remain doc
 annotations summarising the same colours.
 
 ```text
@@ -568,13 +629,13 @@ mirrored to stderr and to `cncdepview.log` (or `--log <file>`).
 |   fail Shape BROKEN.SHP head: 00 00 ...: no decoder matched the bytes                                                |
 | audit log: cncdepview.log        (stderr)                                                                            |
 | $ cncdepview                                                                                                         |
-| cncdepview: give a graph JSON or asset root        (stderr, then exits)                                              |
+| cncdepview: give a graph JSON or asset root  (stderr, after window opens; exits 0)                                   |
 | $ cncdepview graph.json --render out.png --select NOPE                                                               |
 | no node labeled "NOPE"        (stderr; render still writes out.png)                                                  |
 | $ cncdepview --audit                                                                                                 |
-| usage: cncdepview <graph.json | asset-root> --audit        (stderr)                                                  |
+| usage: cncdepview PATH [flags]  (stderr, exit 1; --audit needs a path)                                               |
 | $ cncdepview --render out.png                                                                                        |
-| usage: cncdepview <graph.json | asset-root> --render <out.png>        (stderr)                                       |
+| usage: cncdepview PATH [flags]  (stderr, exit 1; --render needs a path)                                              |
 | ... future headless flags ...                                                                                        |
 | <future: new --flag lines go here>                                                                                   |
 +----------------------------------------------------------------------------------------------------------------------+
@@ -595,37 +656,51 @@ lines, `  failure reasons:` with `   {n:5}  {reason}` lines, and up to 25
 Binary: `cncviewer` (`crates/gui/src/main.rs`, crate `cnc-asset-viewer`).
 winit + softbuffer. Window title: `cncviewer — C&C asset viewer`. Initial
 inner size 1024x640 physical pixels (clamped to at least 320x200). Usage:
-`cncviewer [path] [--palette <file.pal>]`; path may be a MIX archive, SHP,
+`cncviewer [path] [--palette <file.pal>] [--scale <1|2>]`; path may be a MIX archive, SHP,
 VQA, WSA, PCX/TGA/BMP image, AUD, PAL, or a directory (scanned for known
 assets). Files can be dropped onto the window at runtime. `--help`/`-h`
-prints `usage: cncviewer [path] [--palette <file.pal>]` plus
+prints `usage: cncviewer [path] [--palette <file.pal>] [--scale <1|2>]` plus
 `  path: MIX | SHP | VQA | WSA | PCX | TGA | BMP | AUD | PAL | directory`
-and returns. A second positional argument exits 2.
+and `  --scale <1|2>: font scale (default 1; F2 toggles 1x/2x)`, and returns.
+An invalid `--scale` value exits 2. A second positional argument exits 2.
 
 Layout (from `crates/gui/src/render.rs`): two-line top status bar, left
 list panel (one third of width, clamped 160..400 px), right preview panel
 with border. Status line 1 is the viewer status, plus
-`  |  {warning}` when a palette warning exists (e.g.
-`no palette found; using grayscale ramp`). Status line 2 is always:
-`q quit  Esc close  s save PNG  Up/Dn/click/wheel navigate  Enter/dbl-click preview  </> frame  Space/click-preview play`
+`  |  warning: {warning}` when a palette warning exists (e.g.
+`warning: no palette found; using grayscale ramp`). Status line 2 is always:
+`q quit  Esc close  s save PNG  / search  F2 font scale  Up/Dn/click/wheel`
+`navigate  Enter/dbl-click preview  ,/. frame  Left/Right frame (no list)`
+`Space/click-preview play`
 plus `  |  {n} items` when the list is non-empty.
 
 Keybindings (from `handle_key` in code): `q` quit; Esc close (clears
 content and list, status `closed — drop a file or restart with a path`);
-`s` save PNG (`cncviewer_{epoch}_{slot}.png` in cwd, slots `image`, `shp`,
+`s` save PNG (`cncviewer_{epoch_millis}_{slot}_{counter}.png` in cwd —
+milliseconds plus a monotonic counter, so same-millisecond saves never
+collide; slots `image`, `shp`,
 `anim`, `aud`, `pal`; audio/palette give `save not supported for this
 type`, nothing loaded gives `nothing to save`); `,`/`.` (shown as `</>`
 in the footer) step frame back/forward and stop playback; Space toggle
 play (shapes step at 10 fps, animations at their own fps); Up/Down move
 selection (wraps), PgUp/PgDn move by one page of rows, Home/End jump to
 first/last, Enter preview selected row; Left/Right also step frames when
-no list is showing. Mouse: click a list row to select it, click the selected
+no list is showing. `/` starts type-to-search over list labels
+(case-insensitive substring): typing jumps to the first match at or
+after the selection, Enter jumps to the next match (wrapping),
+Backspace deletes a character, Esc cancels search (clearing the query)
+instead of closing; while searching the status line shows
+`/{query}: {pos}/{count} matches` or `no match for '{query}'`, and
+other keys are ignored. `F2` toggles the integer font scale 1x/2x
+(also `--scale <1|2>` at startup); at 2x glyphs render as 16x16
+blocks and layout metrics (row height, top bar, list columns/rows)
+scale accordingly; 1x is unchanged. Mouse: click a list row to select it, click the selected
 row again (or double-click within 500 ms) to preview, wheel scrolls the list
 selection (or steps frames when no list is showing), click the preview panel
 to toggle play/pause. List rows are `{idx:>3} {kind_tag:4} {label}` with
 kind tags `MIX`, `SHP`, `VQA`, `WSA`, `IMAGE`, `AUD`, `PAL`, or `?` for an
 unknown MIX entry; empty list shows `(empty)`; empty preview shows
-`no file loaded`. Colours: background `rgb(24,24,28)`, top bar
+`no file loaded - drop a file on the window`. Colours: background `rgb(24,24,28)`, top bar
 `rgb(36,36,44)`, text `rgb(220,220,220)`, dim `rgb(140,140,150)`,
 selection `rgb(60,90,160)`, warning `rgb(230,180,60)`, waveform
 `rgb(90,220,120)`, border `rgb(70,70,80)`. Images blit nearest-neighbour,
@@ -647,7 +722,7 @@ fps, frame {cur}/{total}`, `AUD: {hz} Hz, {ch} ch, {secs:.2} s`,
 +----------------------------------------------------------------------------------------------------------------------+
 | cncviewer - C&C asset viewer                                                                                         |
 | Open a file: cncviewer <path>, or drop one on the window                                                             |
-| q quit  Esc close  s save PNG  Up/Dn/click/wheel navigate  Enter/dbl-click preview  </> frame  Space/click-preview play               |
+| q quit  Esc close  s save PNG  Up/Dn/click/wheel navigate  Enter/dbl-click preview  </> frame  Space play            |
 |                                                                                                                      |
 | (empty)                                        | no file loaded                                                      |
 |                                                |                                                                     |
@@ -805,9 +880,9 @@ deleting the table.
 - Not verified by running: no binary was executed for this document, and
   no GUI was opened. Mockup values (paths, counts, sizes, fps) are
   representative; formats and strings are quoted from code.
-- Known representative (not verbatim) items, flagged inline: the
-  `cncdeps --edge bogus` error wording, and the `cncdepview` search-match
-  semantics beyond the `search: {query}` line and Enter/Esc handling.
+- The `cncdeps --edge bogus` error wording and the `cncdepview`
+  search-match semantics (Enter cycles matches with wrap-around, stays
+  in search; Esc cancels) are quoted from code, not representative.
 - The `cncdepview` legend rows in mockups are documentation annotations
   summarising `node_color`/`edge_color`; the code also draws the legend
   on screen (top-right panel, `h` toggles).

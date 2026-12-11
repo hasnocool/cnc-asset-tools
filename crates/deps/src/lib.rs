@@ -329,6 +329,15 @@ fn shp_layout_plausible(bytes: &[u8], frames: usize) -> bool {
     true
 }
 
+/// Canonical format detector for all frontends (CLI `inspect`, asset
+/// viewer, dep viewer preview): frontends delegate here and map
+/// [`NodeKind`] to their local kind enums, refining only distinctions
+/// this enum collapses (VQA vs WSA, PCX/TGA/BMP, FNT, tileset) where
+/// their output needs them. Fix detection here once, not per frontend.
+///
+/// Note: the 8x8 bitmap font tables in `gui/src/font.rs` and
+/// `depgui/src/font.rs` are intentionally NOT unified: the two renderers
+/// use different bit orders, so sharing the tables would change glyphs.
 pub fn detect_kind(name: &str, bytes: &[u8]) -> NodeKind {
     let ext = Path::new(name)
         .extension()
