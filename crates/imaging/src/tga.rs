@@ -29,17 +29,12 @@ pub fn read(bytes: &[u8]) -> Result<Image, ImageError> {
     let pixel_total = checked_pixel_count(width, height)?;
     let rgba_len = checked_rgba_len(width, height)?;
 
-    let rle = matches!(img_type, 9 | 10 | 11);
+    let rle = matches!(img_type, 9..=11);
     let base_type = match img_type {
         1 | 9 => 1,
         2 | 10 => 2,
         3 | 11 => 3,
-        other => {
-            return Err(ImageError::Unsupported(format!(
-                "TGA image type {}",
-                other
-            )))
-        }
+        other => return Err(ImageError::Unsupported(format!("TGA image type {}", other))),
     };
 
     let mut pos = 18 + id_len;
@@ -47,7 +42,7 @@ pub fn read(bytes: &[u8]) -> Result<Image, ImageError> {
     // Color map table.
     let mut colormap: Vec<[u8; 4]> = Vec::new();
     if cm_type == 1 {
-        let entry_bytes = (cm_entry_bits as usize + 7) / 8;
+        let entry_bytes = (cm_entry_bits as usize).div_ceil(8);
         if !matches!(cm_entry_bits, 15 | 16 | 24 | 32) {
             return Err(ImageError::Unsupported(format!(
                 "TGA color map entry size {}",
@@ -67,10 +62,14 @@ pub fn read(bytes: &[u8]) -> Result<Image, ImageError> {
             let rgba = match cm_entry_bits {
                 15 | 16 => {
                     let v = u16::from_le_bytes([e[0], e[1]]);
-                    let r = ((v >> 10) & 0x1F) as u8 * 255 / 31;
-                    let g = ((v >> 5) & 0x1F) as u8 * 255 / 31;
-                    let b = (v & 0x1F) as u8 * 255 / 31;
-                    let a = if cm_entry_bits == 16 && (v & 0x8000) == 0 { 0 } else { 255 };
+                    let r = (((v >> 10) & 0x1F) * 255 / 31) as u8;
+                    let g = (((v >> 5) & 0x1F) * 255 / 31) as u8;
+                    let b = ((v & 0x1F) * 255 / 31) as u8;
+                    let a = if cm_entry_bits == 16 && (v & 0x8000) == 0 {
+                        0
+                    } else {
+                        255
+                    };
                     [r, g, b, a]
                 }
                 24 => [e[2], e[1], e[0], 255],
@@ -188,7 +187,11 @@ pub fn read(bytes: &[u8]) -> Result<Image, ImageError> {
         rgba[off + 3] = a;
     }
 
-    Ok(Image { width, height, rgba })
+    Ok(Image {
+        width,
+        height,
+        rgba,
+    })
 }
 
 pub fn save_tga(path: &Path, rgba: &[u8], width: u32, height: u32) -> std::io::Result<()> {
@@ -213,4 +216,125 @@ pub fn save_tga(path: &Path, rgba: &[u8], width: u32, height: u32) -> std::io::R
     }
     file.write_all(&bgr)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(img_type: u8, width: u16, height: u16, depth: u8, desc: u8) -> Vec<u8> {
+        let mut b = vec![0u8; 18];
+        b[2] = img_type;
+        b[12..14].copy_from_slice(&width.to_le_bytes());
+        b[14..16].copy_from_slice(&height.to_le_bytes());
+        b[16] = depth;
+        b[17] = desc;
+        b
+    }
+
+    fn valid_2x2_24bpp() -> Vec<u8> {
+        // BGR pixels: (10,20,30) (40,50,60) (70,80,90) (100,110,120)
+        let mut b = header(2, 2, 2, 24, 0);
+        b.extend_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+        b
+    }
+
+    #[test]
+    fn truncated_at_every_header_boundary_is_err_not_panic() {
+        let full = valid_2x2_24bpp();
+        for len in 0..18 {
+            assert!(read(&full[..len]).is_err(), "len {len} must be Err");
+        }
+        assert!(matches!(read(&full[..0]), Err(ImageError::BadMagic)));
+        assert!(matches!(read(&full[..17]), Err(ImageError::BadMagic)));
+    }
+
+    #[test]
+    fn truncated_pixel_data_is_err_not_panic() {
+        let full = valid_2x2_24bpp();
+        for len in 18..full.len() {
+            assert!(
+                matches!(read(&full[..len]), Err(ImageError::Truncated)),
+                "len {len} must be Truncated, got {:?}",
+                read(&full[..len]).map(|i| (i.width, i.height))
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_id_and_colormap_are_err_not_panic() {
+        // id_len claims 4 id bytes, none present.
+        let mut b = header(2, 1, 1, 24, 0);
+        b[0] = 4;
+        b.extend_from_slice(&[1, 2, 3]);
+        assert!(matches!(read(&b), Err(ImageError::Truncated)));
+        // Color-mapped: 2 palette entries of 24 bits claimed, 1 present.
+        let mut b = header(1, 1, 1, 8, 0);
+        b[1] = 1;
+        b[5..7].copy_from_slice(&2u16.to_le_bytes());
+        b[7] = 24;
+        b.extend_from_slice(&[10, 20, 30]);
+        assert!(matches!(read(&b), Err(ImageError::Truncated)));
+    }
+
+    #[test]
+    fn truncated_rle_packets_are_err_not_panic() {
+        // RLE true-color 2x1: header only, no packet.
+        let b = header(10, 2, 1, 24, 0);
+        assert!(matches!(read(&b), Err(ImageError::Truncated)));
+        // RLE packet header present, pixel bytes missing.
+        let mut b = header(10, 2, 1, 24, 0);
+        b.push(0x81);
+        b.push(10);
+        assert!(matches!(read(&b), Err(ImageError::Truncated)));
+        // Raw packet claims 2 pixels, only 1 present.
+        let mut b = header(10, 2, 1, 24, 0);
+        b.push(0x01);
+        b.extend_from_slice(&[10, 20, 30]);
+        assert!(matches!(read(&b), Err(ImageError::Truncated)));
+    }
+
+    #[test]
+    fn decodes_valid_synthetic_truecolor_tga() {
+        let img = read(&valid_2x2_24bpp()).expect("valid synthetic TGA");
+        assert_eq!((img.width, img.height), (2, 2));
+        assert_eq!(
+            img.rgba,
+            vec![
+                30, 20, 10, 255, //
+                60, 50, 40, 255, //
+                90, 80, 70, 255, //
+                120, 110, 100, 255,
+            ]
+        );
+    }
+
+    #[test]
+    fn decodes_valid_synthetic_grayscale_and_rle_tga() {
+        let mut b = header(3, 2, 1, 8, 0);
+        b.extend_from_slice(&[7, 200]);
+        let img = read(&b).expect("valid grayscale TGA");
+        assert_eq!((img.width, img.height), (2, 1));
+        assert_eq!(img.rgba, vec![7, 7, 7, 255, 200, 200, 200, 255]);
+
+        // RLE packet: repeat one BGR pixel twice.
+        let mut b = header(10, 2, 1, 24, 0);
+        b.extend_from_slice(&[0x81, 10, 20, 30]);
+        let img = read(&b).expect("valid RLE TGA");
+        assert_eq!(img.rgba, vec![30, 20, 10, 255, 30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn decodes_16bit_colormap_max_channels_without_overflow() {
+        // 1x1 color-mapped, one 16-bit entry with all 5-bit channels at
+        // max (31): scaling 31 * 255 / 31 must not overflow u8.
+        let mut b = header(1, 1, 1, 8, 0);
+        b[1] = 1;
+        b[5..7].copy_from_slice(&1u16.to_le_bytes());
+        b[7] = 16;
+        b.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        b.push(0);
+        let img = read(&b).expect("valid 16-bit color-mapped TGA");
+        assert_eq!(img.rgba, vec![255, 255, 255, 255]);
+    }
 }

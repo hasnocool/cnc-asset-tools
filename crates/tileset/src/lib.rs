@@ -53,7 +53,11 @@ pub fn sniff(bytes: &[u8]) -> bool {
     if width == 0 || height == 0 || width > 256 || height > 256 || count == 0 {
         return false;
     }
-    let ra_size = if bytes.len() >= 40 { u32le(bytes, 12) as usize } else { 0 };
+    let ra_size = if bytes.len() >= 40 {
+        u32le(bytes, 12) as usize
+    } else {
+        0
+    };
     let td_size = u32le(bytes, 8) as usize;
     let red_alert = bytes.len() >= 40 && ra_size == bytes.len();
     let (icons, map, header_end) = if red_alert {
@@ -74,7 +78,9 @@ pub fn sniff(bytes: &[u8]) -> bool {
     if icons < header_end || icons > bytes.len() || map > bytes.len() {
         return false;
     }
-    let Some(map_end) = map.checked_add(count) else { return false };
+    let Some(map_end) = map.checked_add(count) else {
+        return false;
+    };
     if map_end > bytes.len() {
         return false;
     }
@@ -88,9 +94,15 @@ pub fn sniff(bytes: &[u8]) -> bool {
     if image_count == 0 {
         return false;
     }
-    let Some(cell) = width.checked_mul(height) else { return false };
-    let Some(icon_bytes) = cell.checked_mul(image_count) else { return false };
-    icons.checked_add(icon_bytes).map_or(false, |end| end <= bytes.len())
+    let Some(cell) = width.checked_mul(height) else {
+        return false;
+    };
+    let Some(icon_bytes) = cell.checked_mul(image_count) else {
+        return false;
+    };
+    icons
+        .checked_add(icon_bytes)
+        .is_some_and(|end| end <= bytes.len())
 }
 
 /// Structural validation shared by detection and decoding.
@@ -108,7 +120,11 @@ pub fn decode(bytes: &[u8]) -> Result<Tileset, TilesetError> {
     if width == 0 || height == 0 || width > 256 || height > 256 || count == 0 {
         return Err(TilesetError::BadMagic);
     }
-    let ra_size = if bytes.len() >= 40 { u32le(bytes, 12) as usize } else { 0 };
+    let ra_size = if bytes.len() >= 40 {
+        u32le(bytes, 12) as usize
+    } else {
+        0
+    };
     let td_size = u32le(bytes, 8) as usize;
     let red_alert = bytes.len() >= 40 && ra_size == bytes.len();
     let (icons, map, trans, color_map, map_width, map_height, header_end) = if red_alert {
@@ -152,13 +168,14 @@ pub fn decode(bytes: &[u8]) -> Result<Tileset, TilesetError> {
     if image_count == 0 {
         return Err(TilesetError::Unsupported("no stored icon images".into()));
     }
-    let cell = width
-        .checked_mul(height)
-        .ok_or(TilesetError::Truncated)?;
+    let cell = width.checked_mul(height).ok_or(TilesetError::Truncated)?;
     let icon_bytes = cell
         .checked_mul(image_count)
         .ok_or(TilesetError::Truncated)?;
-    if icons.checked_add(icon_bytes).map_or(true, |end| end > bytes.len()) {
+    if icons
+        .checked_add(icon_bytes)
+        .map_or(true, |end| end > bytes.len())
+    {
         return Err(TilesetError::Truncated);
     }
     let mut images = Vec::with_capacity(image_count);
@@ -169,7 +186,10 @@ pub fn decode(bytes: &[u8]) -> Result<Tileset, TilesetError> {
     let _ = trans;
     let color_map = if red_alert {
         let len = map_width.saturating_mul(map_height);
-        if color_map.checked_add(len).map_or(true, |end| end > bytes.len()) {
+        if color_map
+            .checked_add(len)
+            .map_or(true, |end| end > bytes.len())
+        {
             Vec::new()
         } else {
             bytes[color_map..color_map + len].to_vec()
@@ -201,26 +221,17 @@ impl Tileset {
         let (cols, rows, use_map) = if layout {
             (self.map_width, self.map_height, true)
         } else {
-            (16usize.max(1), self.images.len().div_ceil(16).max(1), false)
+            (16usize, self.images.len().div_ceil(16).max(1), false)
         };
         let out_w = cols.checked_mul(self.width)?;
         let out_h = rows.checked_mul(self.height)?;
-        if out_w == 0
-            || out_h == 0
-            || out_w.saturating_mul(out_h) > 16_000_000
-        {
+        if out_w == 0 || out_h == 0 || out_w.saturating_mul(out_h) > 16_000_000 {
             return None;
         }
         let mut rgba = vec![0u8; out_w * out_h * 4];
         let cells: Vec<(usize, usize, usize)> = if use_map {
             (0..self.count)
-                .map(|i| {
-                    (
-                        i % self.map_width,
-                        i / self.map_width,
-                        self.map[i] as usize,
-                    )
-                })
+                .map(|i| (i % self.map_width, i / self.map_width, self.map[i] as usize))
                 .collect()
         } else {
             (0..self.images.len())
@@ -295,5 +306,62 @@ mod tests {
     #[test]
     fn rejects_random_bytes() {
         assert!(!looks_like(b"not a tileset at all"));
+    }
+
+    #[test]
+    fn empty_and_truncated_inputs_are_err_not_panic() {
+        assert!(matches!(decode(&[]), Err(TilesetError::Truncated)));
+        assert!(!looks_like(&[]));
+        let full = ra_fixture();
+        for len in 0..full.len() {
+            assert!(decode(&full[..len]).is_err(), "len {len} must be Err");
+            assert!(!looks_like(&full[..len]), "len {len} must not sniff");
+        }
+    }
+
+    #[test]
+    fn bad_magic_and_bad_dimensions_are_err_not_panic() {
+        // Zero width.
+        let mut b = ra_fixture();
+        b[0..2].copy_from_slice(&0u16.to_le_bytes());
+        assert!(matches!(decode(&b), Err(TilesetError::BadMagic)));
+        assert!(!looks_like(&b));
+        // Zero count.
+        let mut b = ra_fixture();
+        b[4..6].copy_from_slice(&0u16.to_le_bytes());
+        assert!(matches!(decode(&b), Err(TilesetError::BadMagic)));
+        // Width over the 256 cap.
+        let mut b = ra_fixture();
+        b[0..2].copy_from_slice(&257u16.to_le_bytes());
+        assert!(matches!(decode(&b), Err(TilesetError::BadMagic)));
+        // Size fields match neither RA nor TD total length.
+        let mut b = ra_fixture();
+        b[12..16].copy_from_slice(&9999u32.to_le_bytes());
+        b[8..12].copy_from_slice(&9999u32.to_le_bytes());
+        assert!(matches!(decode(&b), Err(TilesetError::BadMagic)));
+        assert!(!looks_like(&b));
+        // Random bytes of plausible length.
+        assert!(decode(&[0xABu8; 64]).is_err());
+        assert!(!looks_like(&[0xABu8; 64]));
+    }
+
+    #[test]
+    fn out_of_bounds_offsets_are_err_not_panic() {
+        // Icons offset past end of file.
+        let mut b = ra_fixture();
+        b[16..20].copy_from_slice(&9999u32.to_le_bytes());
+        assert!(matches!(decode(&b), Err(TilesetError::Truncated)));
+        assert!(!looks_like(&b));
+        // Map offset past end of file.
+        let mut b = ra_fixture();
+        b[36..40].copy_from_slice(&9999u32.to_le_bytes());
+        assert!(matches!(decode(&b), Err(TilesetError::Truncated)));
+        assert!(!looks_like(&b));
+        // Map entries all empty (0xFF): no stored icon images.
+        let mut b = ra_fixture();
+        b[48] = 0xFF;
+        b[49] = 0xFF;
+        assert!(matches!(decode(&b), Err(TilesetError::Unsupported(_))));
+        assert!(!looks_like(&b));
     }
 }

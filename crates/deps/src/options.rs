@@ -9,6 +9,8 @@ pub struct ScanOptions {
     pub max_entries: usize,
     /// Skip archives whose (name, size) was already scanned.
     pub dedupe_archives: bool,
+    /// Include loose files outside MIX archives as typed nodes.
+    pub loose: bool,
 }
 
 impl Default for ScanOptions {
@@ -17,6 +19,7 @@ impl Default for ScanOptions {
             parse_ini: true,
             max_entries: 100_000,
             dedupe_archives: true,
+            loose: false,
         }
     }
 }

@@ -3,7 +3,7 @@
 //!
 //! Usage:
 //! ```text
-//! cncdeps scan <root> [--no-ini] [--max-entries N=100000] [--out graph.json]
+//! cncdeps diff [--json] <a.json> <b.json>
 //! cncdeps stats [--json] <graph.json>
 //! cncdeps query [--json] <graph.json> <node-label-or-id> [--refs] [--deps] [--path <target>]
 //! cncdeps tree <graph.json> <root> [--depth N=5]
@@ -11,6 +11,8 @@
 //! cncdeps mermaid <graph.json> [--edge K] [--out file]
 //! ```
 //! Exit 0 success, 1 runtime error, 2 usage error (usage errors on stderr).
+//! `diff` exits 1 when differences are found (report on stdout); load
+//! errors also exit 1 but print `error: ...` on stderr. 0 = identical.
 //! Error prefix: `error: {msg}` on stderr (one prefix for this binary).
 
 use std::collections::{HashSet, VecDeque};
@@ -71,6 +73,28 @@ fn run(args: &[String]) -> CliResult<ExitCode> {
     let Some(cmd) = args.first() else {
         return Err(CliError::usage(usage_text()));
     };
+    // Hidden top-level flags: shell completions and man page.
+    if cmd == "--completions" {
+        let Some(shell) = args.get(1) else {
+            return Err(CliError::usage(
+                "--completions needs a shell (bash|zsh|fish)",
+            ));
+        };
+        if args.len() != 2 {
+            return Err(CliError::usage(
+                "--completions takes exactly one shell (bash|zsh|fish)",
+            ));
+        }
+        print!("{}", completions(shell)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cmd == "--man" {
+        if args.len() != 1 {
+            return Err(CliError::usage("--man takes no arguments"));
+        }
+        print!("{}", man_text());
+        return Ok(ExitCode::SUCCESS);
+    }
     // `<cmd> --help` prints that subcommand's usage to stdout, exit 0.
     if args[1..].iter().any(|a| a == "--help" || a == "-h") {
         print!("{}", help_for(cmd));
@@ -83,6 +107,7 @@ fn run(args: &[String]) -> CliResult<ExitCode> {
         "tree" => cmd_tree(&args[1..]),
         "dot" => cmd_dot(&args[1..]),
         "mermaid" => cmd_mermaid(&args[1..]),
+        "diff" => cmd_diff(&args[1..]),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(ExitCode::SUCCESS)
@@ -95,23 +120,63 @@ fn run(args: &[String]) -> CliResult<ExitCode> {
 
 fn help_for(cmd: &str) -> String {
     let text = match cmd {
-        "scan" => "usage: cncdeps scan <root> [--no-ini] [--max-entries N=100000] [--out graph.json]\n  example: cncdeps scan /path/to/install --out graph.json\n",
+        "scan" => "usage: cncdeps scan <root> [--loose] [--no-ini] [--max-entries N=100000] [--out graph.json]\n  example: cncdeps scan /path/to/install --out graph.json\n",
         "stats" => "usage: cncdeps stats [--json] <graph.json>\n  example: cncdeps stats graph.json\n",
         "query" => "usage: cncdeps query [--json] <graph.json> <node-label-or-id> [--refs] [--deps] [--path <target>]\n  example: cncdeps query graph.json conquer.mix --deps\n",
         "tree" => "usage: cncdeps tree <graph.json> <root> [--depth N=5]\n  example: cncdeps tree graph.json conquer.mix --depth 5\n",
         "dot" => "usage: cncdeps dot <graph.json> [--edge contains|references|palette|audio|video|remap] [--out file]\n  example: cncdeps dot graph.json --out graph.dot\n",
         "mermaid" => "usage: cncdeps mermaid <graph.json> [--edge KIND] [--out file]\n  example: cncdeps mermaid graph.json --out graph.mmd\n",
+        "diff" => "usage: cncdeps diff [--json] <a.json> <b.json>\n  example: cncdeps diff before.json after.json\n",
         _ => return usage_text().to_string(),
     };
+    if cmd == "diff" {
+        return format!("{text}exit codes: 0 identical, 1 differences found or load/runtime error (load errors print `error: ...` on stderr), 2 usage error.\n");
+    }
     format!("{text}exit codes: 0 success, 1 runtime error, 2 usage error.\n")
 }
 
 fn usage_text() -> &'static str {
-    "usage:\n  cncdeps scan <root> [--no-ini] [--max-entries N=100000] [--out graph.json]\n  cncdeps stats [--json] <graph.json>\n  cncdeps query [--json] <graph.json> <node-label-or-id> [--refs] [--deps] [--path <target>]\n  cncdeps tree <graph.json> <root> [--depth N=5]\n  cncdeps dot <graph.json> [--edge contains|references|palette|audio|video|remap] [--out file]\n  cncdeps mermaid <graph.json> [--edge KIND] [--out file]\n\nnotes:\n  errors: `error: {msg}` on stderr.\n  exit codes: 0 success, 1 runtime error, 2 usage error.\n\nexamples:\n  cncdeps scan /path/to/install --out graph.json\n  cncdeps stats graph.json\n  cncdeps query graph.json conquer.mix --deps\n  cncdeps tree graph.json conquer.mix --depth 5\n  cncdeps dot graph.json --out graph.dot\n  cncdeps mermaid graph.json --out graph.mmd\n"
+    "usage:\n  cncdeps scan <root> [--loose] [--no-ini] [--max-entries N=100000] [--out graph.json]\n  cncdeps stats [--json] <graph.json>\n  cncdeps query [--json] <graph.json> <node-label-or-id> [--refs] [--deps] [--path <target>]\n  cncdeps tree <graph.json> <root> [--depth N=5]\n  cncdeps dot <graph.json> [--edge contains|references|palette|audio|video|remap] [--out file]\n  cncdeps mermaid <graph.json> [--edge KIND] [--out file]\n  cncdeps diff [--json] <a.json> <b.json>\n\nnotes:\n  errors: `error: {msg}` on stderr.\n  exit codes: 0 success, 1 runtime error, 2 usage error.\n  diff: 0 identical, 1 differences found (report on stdout) or load/runtime error (`error: ...` on stderr), 2 usage error.\n  hidden: --completions <bash|zsh|fish> prints a shell completion script; --man prints a man page.\n\nexamples:\n  cncdeps scan /path/to/install --out graph.json\n  cncdeps stats graph.json\n  cncdeps query graph.json conquer.mix --deps\n  cncdeps tree graph.json conquer.mix --depth 5\n  cncdeps dot graph.json --out graph.dot\n  cncdeps mermaid graph.json --out graph.mmd\n  cncdeps diff before.json after.json\n"
 }
 
 fn print_usage() {
     print!("{}", usage_text());
+}
+
+/// Top-level command names: single source for completions/man drift tests.
+const COMMANDS: &[&str] = &[
+    "scan", "stats", "query", "tree", "dot", "mermaid", "diff", "help",
+];
+
+fn completions(shell: &str) -> CliResult<String> {
+    let words = COMMANDS.join(" ");
+    match shell {
+        "bash" => Ok(format!(
+            "# bash completion for cncdeps\n_cncdeps() {{\n    local cur\n    cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n    COMPREPLY=( $(compgen -W \"{words} --help --completions --man\" -- \"$cur\") )\n}}\ncomplete -F _cncdeps cncdeps\n"
+        )),
+        "zsh" => {
+            let mut lines = String::new();
+            for c in COMMANDS {
+                lines.push_str(&format!("        '{c}:{c}'\n"));
+            }
+            Ok(format!(
+                "#compdef cncdeps\n_cncdeps() {{\n    local -a commands\n    commands=(\n{lines}    )\n    _describe 'command' commands\n}}\n_cncdeps \"$@\"\n"
+            ))
+        }
+        "fish" => Ok(format!(
+            "complete -c cncdeps -f\ncomplete -c cncdeps -n '__fish_use_subcommand' -a '{words} --help --completions --man'\n"
+        )),
+        other => Err(CliError::usage(format!(
+            "unknown shell '{other}' for --completions (expected bash, zsh, or fish)"
+        ))),
+    }
+}
+
+fn man_text() -> String {
+    format!(
+        ".TH CNCDEPS 1\n.SH NAME\ncncdeps \\- C&C asset dependency scanner and query CLI\n.SH SYNOPSIS\n.B cncdeps\n.I command\n.RI [ options ]\n.br\n.B cncdeps --completions\n.I bash|zsh|fish\n.br\n.B cncdeps --man\n.SH COMMANDS\n{}\n.SH EXIT STATUS\n0 success (diff: identical)\n.br\n1 runtime error (diff: differences found)\n.br\n2 usage error\n.SH NOTES\nErrors print as `error: {{msg}}` on stderr.\n",
+        COMMANDS.join(", ")
+    )
 }
 
 fn json_escape(s: &str) -> String {
@@ -202,7 +267,7 @@ fn flag_value(args: &[String], i: &mut usize, flag: &str) -> CliResult<String> {
     args.get(*i)
         .filter(|v| !v.starts_with("--"))
         .ok_or_else(|| CliError::usage(format!("{flag} needs a value")))
-        .map(|s| s.clone())
+        .cloned()
 }
 
 fn unknown_flag(a: &str) -> CliError {
@@ -336,7 +401,7 @@ fn report_scan_progress(
         } else if p
             .extension()
             .and_then(|x| x.to_str())
-            .map_or(false, |x| x.eq_ignore_ascii_case("MIX"))
+            .is_some_and(|x| x.eq_ignore_ascii_case("MIX"))
         {
             *n += 1;
             if *n % 100 == 0 {
@@ -357,6 +422,7 @@ fn cmd_scan(args: &[String]) -> CliResult<ExitCode> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--loose" => opts.loose = true,
             "--no-ini" => opts.parse_ini = false,
             "--max-entries" => {
                 let v = flag_value(args, &mut i, "--max-entries")?;
@@ -434,6 +500,170 @@ fn cmd_stats(args: &[String]) -> CliResult<ExitCode> {
         println!("  {:?}: {n}", k);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// diff
+// ---------------------------------------------------------------------------
+
+fn diff_node_json(n: &cnc_deps::DiffNode) -> String {
+    format!(
+        "{{\"label\": \"{}\", \"kind\": \"{:?}\", \"detail\": \"{}\"}}",
+        json_escape(&n.label),
+        n.kind,
+        json_escape(&n.detail)
+    )
+}
+
+fn diff_edge_json(e: &cnc_deps::DiffEdge) -> String {
+    format!(
+        "{{\"from\": \"{}\", \"to\": \"{}\", \"kind\": \"{}\", \"label\": \"{}\"}}",
+        json_escape(&e.from),
+        json_escape(&e.to),
+        edge_name(e.kind),
+        json_escape(&e.label)
+    )
+}
+
+/// One JSON object for `diff --json`; keys mirror the text report fields.
+fn diff_json(d: &cnc_deps::GraphDiff) -> String {
+    let added_nodes: Vec<String> = d.added_nodes.iter().map(diff_node_json).collect();
+    let removed_nodes: Vec<String> = d.removed_nodes.iter().map(diff_node_json).collect();
+    let changed_nodes: Vec<String> = d
+        .changed_nodes
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"label\": \"{}\", \"kind\": \"{:?}\", \"before_detail\": \"{}\", \"after_detail\": \"{}\"}}",
+                json_escape(&c.label),
+                c.kind,
+                json_escape(&c.before_detail),
+                json_escape(&c.after_detail)
+            )
+        })
+        .collect();
+    let added_edges: Vec<String> = d.added_edges.iter().map(diff_edge_json).collect();
+    let removed_edges: Vec<String> = d.removed_edges.iter().map(diff_edge_json).collect();
+    let edge_deltas: Vec<String> = d
+        .edge_deltas
+        .iter()
+        .map(|x| {
+            format!(
+                "{{\"kind\": \"{}\", \"before\": {}, \"after\": {}, \"delta\": {}}}",
+                edge_name(x.kind),
+                x.before,
+                x.after,
+                x.delta
+            )
+        })
+        .collect();
+    format!(
+        "{{\"identical\": {}, \"added_nodes\": [{}], \"removed_nodes\": [{}], \"changed_nodes\": [{}], \"added_edges\": [{}], \"removed_edges\": [{}], \"edge_deltas\": [{}], \"unresolved_before\": {}, \"unresolved_after\": {}}}",
+        d.is_identical(),
+        added_nodes.join(", "),
+        removed_nodes.join(", "),
+        changed_nodes.join(", "),
+        added_edges.join(", "),
+        removed_edges.join(", "),
+        edge_deltas.join(", "),
+        d.unresolved_before,
+        d.unresolved_after
+    )
+}
+
+fn print_diff_text(d: &cnc_deps::GraphDiff) {
+    println!("added nodes: {}", d.added_nodes.len());
+    for n in &d.added_nodes {
+        println!("  + {} [{:?}] {}", n.label, n.kind, n.detail);
+    }
+    println!("removed nodes: {}", d.removed_nodes.len());
+    for n in &d.removed_nodes {
+        println!("  - {} [{:?}] {}", n.label, n.kind, n.detail);
+    }
+    println!("changed nodes: {}", d.changed_nodes.len());
+    for c in &d.changed_nodes {
+        println!("  ~ {} [{:?}]", c.label, c.kind);
+        println!("    before: {}", c.before_detail);
+        println!("    after: {}", c.after_detail);
+    }
+    println!("added edges: {}", d.added_edges.len());
+    for e in &d.added_edges {
+        println!(
+            "  + {} -> {} [{}] {}",
+            e.from,
+            e.to,
+            edge_name(e.kind),
+            e.label
+        );
+    }
+    println!("removed edges: {}", d.removed_edges.len());
+    for e in &d.removed_edges {
+        println!(
+            "  - {} -> {} [{}] {}",
+            e.from,
+            e.to,
+            edge_name(e.kind),
+            e.label
+        );
+    }
+    println!("edge counts:");
+    let mut any_delta = false;
+    for x in &d.edge_deltas {
+        if x.delta != 0 {
+            any_delta = true;
+            println!(
+                "  {}: {} -> {} ({:+})",
+                edge_name(x.kind),
+                x.before,
+                x.after,
+                x.delta
+            );
+        }
+    }
+    if !any_delta {
+        println!("  (no edge count changes)");
+    }
+    if d.unresolved_before > 0 || d.unresolved_after > 0 {
+        println!(
+            "unresolved edges: {} -> {} ({:+})",
+            d.unresolved_before,
+            d.unresolved_after,
+            d.unresolved_after as i64 - d.unresolved_before as i64
+        );
+    }
+    if d.is_identical() {
+        println!("no differences");
+    } else {
+        println!("differences found");
+    }
+}
+
+/// Exit 0 when identical, 1 when differences found (report on stdout);
+/// load errors also exit 1 via `error: ...` on stderr. Usage errors: 2.
+fn cmd_diff(args: &[String]) -> CliResult<ExitCode> {
+    let (json, args) = take_json_flag(args);
+    if let Some(f) = args.iter().find(|a| a.starts_with("--")) {
+        return Err(unknown_flag(f));
+    }
+    if args.len() < 2 {
+        return Err(CliError::usage("diff needs <a.json> <b.json>"));
+    }
+    if args.len() > 2 {
+        return Err(unexpected_arg(&args[2]));
+    }
+    let a = load_graph(&args[0])?;
+    let b = load_graph(&args[1])?;
+    let d = cnc_deps::diff_graphs(&a, &b);
+    if json {
+        println!("{}", diff_json(&d));
+    } else {
+        print_diff_text(&d);
+    }
+    Ok(if d.is_identical() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -709,5 +939,191 @@ mod tests {
         assert!(q.contains("\"deps\": ["), "{q}");
         assert!(q.contains("\"edge\": \"contains\""), "{q}");
         assert!(q.contains("\"path\": ["), "{q}");
+    }
+
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn new(tag: &str, content: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("cncdeps-test-{}-{tag}", std::process::id()));
+            std::fs::write(&path, content).expect("write temp fixture");
+            Self(path)
+        }
+        fn as_str(&self) -> &str {
+            self.0.to_str().expect("temp path is utf8")
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn synthetic_graph_json() -> String {
+        let mut g = Graph::default();
+        let a = g.add_node("a.mix", cnc_deps::NodeKind::Archive, "d");
+        let b = g.add_node("b.txt", cnc_deps::NodeKind::Other, "d2");
+        g.add_edge(a, b, EdgeKind::Contains, "contains");
+        cnc_deps::to_json(&g)
+    }
+
+    #[test]
+    fn smoke_stats_query_tree_dot_over_synthetic_graph_json() {
+        let graph = TempFile::new("smoke-graph.json", &synthetic_graph_json());
+        let p = graph.as_str();
+
+        assert_eq!(cmd_stats(&args(&["--json", p])).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(cmd_stats(&args(&[p])).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(
+            cmd_query(&args(&[p, "a.mix", "--deps"])).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_query(&args(&["--json", p, "a.mix", "--path", "b.txt"])).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_tree(&args(&[p, "a.mix", "--depth", "2"])).unwrap(),
+            ExitCode::SUCCESS
+        );
+
+        let dot_out = TempFile::new("smoke-out.dot", "");
+        assert_eq!(
+            cmd_dot(&args(&[p, "--out", dot_out.as_str()])).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let dot = std::fs::read_to_string(&dot_out.0).expect("read dot output");
+        assert!(dot.contains("a.mix"), "{dot}");
+        assert!(dot.contains("b.txt"), "{dot}");
+
+        let mmd_out = TempFile::new("smoke-out.mmd", "");
+        assert_eq!(
+            cmd_mermaid(&args(&[p, "--out", mmd_out.as_str()])).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let mmd = std::fs::read_to_string(&mmd_out.0).expect("read mermaid output");
+        assert!(mmd.contains("a.mix"), "{mmd}");
+    }
+
+    #[test]
+    fn smoke_missing_node_and_bad_json_are_errors() {
+        let graph = TempFile::new("smoke-missing.json", &synthetic_graph_json());
+        let e = cmd_query(&args(&[graph.as_str(), "nope.txt"])).unwrap_err();
+        assert_eq!(e.code, 1);
+        assert!(e.msg.contains("nope.txt"), "{}", e.msg);
+        let e = cmd_tree(&args(&[graph.as_str(), "nope.txt"])).unwrap_err();
+        assert_eq!(e.code, 1);
+
+        let bad = TempFile::new("smoke-bad.json", "not json");
+        let e = cmd_stats(&args(&[bad.as_str()])).unwrap_err();
+        assert_eq!(e.code, 1);
+    }
+    fn synthetic_graph_json_b() -> String {
+        let mut g = Graph::default();
+        let a = g.add_node("a.mix", cnc_deps::NodeKind::Archive, "d");
+        let b = g.add_node("b.txt", cnc_deps::NodeKind::Other, "d-changed");
+        let c = g.add_node("c.txt", cnc_deps::NodeKind::Other, "d3");
+        g.add_edge(a, b, EdgeKind::Contains, "contains");
+        g.add_edge(a, c, EdgeKind::Contains, "contains");
+        cnc_deps::to_json(&g)
+    }
+
+    #[test]
+    fn diff_identical_exit0_and_different_exit1() {
+        let ga = TempFile::new("diff-a.json", &synthetic_graph_json());
+        let gb = TempFile::new("diff-b.json", &synthetic_graph_json_b());
+        assert_eq!(
+            cmd_diff(&args(&[ga.as_str(), ga.as_str()])).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_diff(&args(&["--json", ga.as_str(), ga.as_str()])).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_diff(&args(&[ga.as_str(), gb.as_str()])).unwrap(),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            cmd_diff(&args(&["--json", ga.as_str(), gb.as_str()])).unwrap(),
+            ExitCode::from(1)
+        );
+    }
+
+    #[test]
+    fn diff_usage_and_load_errors() {
+        let ga = TempFile::new("diff-err-a.json", &synthetic_graph_json());
+        let e = cmd_diff(&args(&[ga.as_str()])).unwrap_err();
+        assert_eq!(e.code, 2);
+        let e = cmd_diff(&args(&[ga.as_str(), ga.as_str(), "extra"])).unwrap_err();
+        assert_eq!(e.code, 2);
+        assert!(e.msg.contains("extra"), "{}", e.msg);
+        let e = cmd_diff(&args(&["--bogus", ga.as_str(), ga.as_str()])).unwrap_err();
+        assert_eq!(e.code, 2);
+        assert!(e.msg.contains("--bogus"), "{}", e.msg);
+        let e = cmd_diff(&args(&["/nonexistent-cncdeps-diff.json", ga.as_str()])).unwrap_err();
+        assert_eq!(e.code, 1);
+        assert!(
+            e.msg.contains("/nonexistent-cncdeps-diff.json"),
+            "{}",
+            e.msg
+        );
+        assert_eq!(run(&args(&["diff", "--help"])).unwrap(), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn diff_json_builder_keys() {
+        let ga = cnc_deps::from_json(&synthetic_graph_json()).unwrap();
+        let gb = cnc_deps::from_json(&synthetic_graph_json_b()).unwrap();
+        let d = cnc_deps::diff_graphs(&ga, &gb);
+        let j = diff_json(&d);
+        assert!(j.contains("\"identical\": false"), "{j}");
+        assert!(j.contains("\"added_nodes\": ["), "{j}");
+        assert!(j.contains("\"label\": \"c.txt\""), "{j}");
+        assert!(j.contains("\"changed_nodes\": ["), "{j}");
+        assert!(j.contains("\"before_detail\": \"d2\""), "{j}");
+        assert!(j.contains("\"after_detail\": \"d-changed\""), "{j}");
+        assert!(j.contains("\"edge_deltas\": ["), "{j}");
+        assert!(
+            j.contains("\"kind\": \"contains\", \"before\": 1, \"after\": 2, \"delta\": 1"),
+            "{j}"
+        );
+        assert!(j.contains("\"unresolved_before\": 0"), "{j}");
+        let same = diff_json(&cnc_deps::diff_graphs(&ga, &ga));
+        assert!(same.contains("\"identical\": true"), "{same}");
+    }
+
+    #[test]
+    fn completions_contain_every_command_and_reject_unknown_shell() {
+        for shell in ["bash", "zsh", "fish"] {
+            let out = completions(shell).unwrap();
+            for c in COMMANDS {
+                assert!(out.contains(c), "{shell} completions missing {c}:\n{out}");
+                assert!(
+                    usage_text().contains(c) || *c == "help",
+                    "usage missing {c}"
+                );
+            }
+            assert_eq!(
+                run(&args(&["--completions", shell])).unwrap(),
+                ExitCode::SUCCESS
+            );
+        }
+        let e = run(&args(&["--completions", "powershell"])).unwrap_err();
+        assert_eq!(e.code, 2);
+        assert!(e.msg.contains("powershell"), "{}", e.msg);
+        let e = run(&args(&["--completions"])).unwrap_err();
+        assert_eq!(e.code, 2);
+    }
+
+    #[test]
+    fn man_contains_required_sections() {
+        let m = man_text();
+        for s in ["NAME", "SYNOPSIS", "COMMANDS", "EXIT STATUS"] {
+            assert!(m.contains(s), "man missing {s}:\n{m}");
+        }
+        assert_eq!(run(&args(&["--man"])).unwrap(), ExitCode::SUCCESS);
     }
 }

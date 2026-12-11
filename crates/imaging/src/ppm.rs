@@ -4,7 +4,7 @@ use std::path::Path;
 pub fn save_ppm(path: &Path, rgba: &[u8], width: u32, height: u32) -> std::io::Result<()> {
     let mut file = std::fs::File::create(path)?;
     file.write_all(b"P6\n")?;
-    write!(file, "{} {}\n", width, height)?;
+    writeln!(file, "{} {}", width, height)?;
     file.write_all(b"255\n")?;
 
     let mut pixel_data = vec![0u8; (width * height * 3) as usize];

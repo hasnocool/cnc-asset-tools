@@ -32,9 +32,12 @@
 //! recursed up to depth 3, with `Contains` edges from the outer entry
 //! node.
 
+mod diff;
 mod export;
 mod options;
 mod scan;
+
+pub use diff::{diff_graphs, ChangedNode, DiffEdge, DiffNode, EdgeKindDelta, GraphDiff};
 
 pub use export::{from_json, to_dot, to_json, to_mermaid, to_tree};
 pub use options::ScanOptions;
@@ -240,8 +243,7 @@ impl Graph {
         }
         let mut remap: HashMap<NodeId, NodeId> = HashMap::new();
         let mut out = Graph::default();
-        for id in 0..self.nodes.len() {
-            let n = &self.nodes[id];
+        for (id, n) in self.nodes.iter().enumerate() {
             let id = NodeId(id as u32);
             if kept.contains(&id) {
                 let new_id = out.add_node(n.label.clone(), n.kind, n.detail.clone());
@@ -557,7 +559,7 @@ mod tests {
     }
 
     /// Minimal valid classic MIX via cnc_mix::create.
-    fn make_mix(path: &PathBuf, entries: &[(String, Vec<u8>)]) {
+    fn make_mix(path: &Path, entries: &[(String, Vec<u8>)]) {
         cnc_mix::create(path, entries).unwrap();
     }
 

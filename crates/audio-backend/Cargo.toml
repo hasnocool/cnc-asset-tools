@@ -1,0 +1,10 @@
+[package]
+name = "cnc-audio-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Shared AUD playback backend for cncviewer/cncdepview: rodio player with temp-WAV child fallback"
+
+[dependencies]
+rodio = { version = "0.22", default-features = false, features = ["playback"] }

@@ -1,7 +1,7 @@
 # cnc-asset-tools
 
 Asset tools for Command & Conquer Remastered Collection (Tiberian Dawn and
-Red Alert data), in Rust. Two CLIs and two winit GUIs plus shared format
+Red Alert data), in Rust. Three CLIs and two winit GUIs plus shared format
 crates. Reuses the byte-faithful transpiled crates vendored under
 `crates/vendor/` (MIX crypto, CRC, palette, support) where they exist,
 and implements the formats that were still missing. LCW decompression uses a
@@ -19,10 +19,11 @@ Binaries (in `target/release/`):
 
 | Binary | Purpose |
 |---|---|
-| `cncassets` | CLI: MIX list/extract/create/find, SHP info/render, AUD info/decode, VQA info/decode, WSA decode, image convert, inspect, install discovery |
+| `cncassets` | CLI: discover/inspect/help; MIX list/find/extract/create/add/remove/replace; MEG list/extract; MAP info/dump; SHP info/render/build; AUD info/decode/encode; VQA/WSA info/decode/encode (+mux); img/pal/tileset/fnt info+convert/render; batch; mod build |
 | `cncviewer` | GUI: MIX browser, SHP/WSA/VQA playback, PCX/TGA/BMP view, AUD waveform, PAL grid |
 | `cncdeps` | CLI: build/query/export the asset dependency graph |
 | `cncdepview` | GUI: interactive dependency graph plus asset preview/playback (SHP/WSA/VQA/images, AUD waveforms with audio playhead/time, palettes, MIX metadata) |
+| `cncconvert` | CLI: standalone recursive batch converter (`cncconvert [--force] <indir> <outdir>`); AUD->WAV, SHP/VQA/WSA->PNG frames, images->PNG, MIX->extracted entries |
 
 ![cncdepview archive focus](docs/depview.png)
 
@@ -33,9 +34,9 @@ OpenRA sample assets `[external, not reproducible here]`:
 
 | Format | Status | Evidence |
 |---|---|---|
-| MIX (classic + Remastered encrypted/digest) | read, extract, create (classic writer) | Header size is the data-section length (verified on all 131 classic archives); encrypted indexes decrypt with the game RSA key, start after the 8-byte-padded cipher region, and honour the trailing SHA-1 digest flag; nested archives parse in memory |
-| SHP (TD/RA) | decode + render | 265 real TD shapes decode; LCW, XOR-base and XOR-chain frames; OpenRA `afld.shp` renders |
-| AUD (chunked, IMA + Westwood ADPCM) | decode + WAV | Real TD `AUD.MIX` entry sample-identical to ffmpeg (1,059,486 samples) `[external, not reproducible here]` |
+| MIX (classic + Remastered encrypted/digest) | read, extract, create/add/remove/replace (classic, encrypted, digest writers; game acceptance unverified) | Header size is the data-section length (verified on all 131 classic archives); encrypted indexes decrypt with the game RSA key, start after the 8-byte-padded cipher region, and honour the trailing SHA-1 digest flag; nested archives parse in memory |
+| SHP (TD/RA) | decode + render + encode (`shp build`; bit-exactness unverified) | 265 real TD shapes decode; LCW, XOR-base and XOR-chain frames; OpenRA `afld.shp` renders |
+| AUD (chunked, IMA + Westwood ADPCM) | decode + WAV + encode (`aud encode` pcm/ima/westwood; bit-exactness unverified) | Real TD `AUD.MIX` entry sample-identical to ffmpeg (1,059,486 samples) `[external, not reproducible here]` |
 | VQA v1/v2 (FORM/WVQA, pal8) | decode video + SND2 audio | `SIZZLE.VQA` (451 frames) and a TD movie (251 frames) pixel-identical to ffmpeg on sampled frames; decoded audio bit-identical (379,994 samples) `[external, not reproducible here]` |
 | WSA | decode + render | 9 real TD animations decode; frame-to-frame deltas coherent |
 | Remastered LORES1/HIRES1 payloads | decode as SHP | 22/22 entries decode: low/high-res pairs (32x24 / 64x48) and two 50x39 animations; trailing zero sentinels are accepted |
@@ -51,9 +52,12 @@ Notes and limits (documented, not silent):
 - VQA version 3 (15-bit high-colour) is rejected with `Unsupported`.
 - VQA palettes can change mid-stream; `Animation::frame_palettes` carries the
   per-frame palette, and both frontends use it.
-- MIX writing is classic (unencrypted) only and writes the real Westwood
-  data-section size field. Reading handles classic, plain newer, encrypted and
-  digest-bearing headers.
+- MIX writing covers classic, encrypted-index (`--encrypted`), and
+  digest (`--digest`, implies encrypted plus trailing SHA-1 over the
+  data section) forms and writes the real Westwood data-section size
+  field. Game acceptance of encrypted/digest writes is unverified.
+  Reading handles classic, plain newer, encrypted and digest-bearing
+  headers.
 - Remastered `LORES1/HIRES1` payloads are standard TD/RA SHPs (32x24/64x48
   low/high pairs plus two 50x39 animations); all 22 decode, including the
   zero-offset sentinel table entries.
@@ -96,21 +100,37 @@ cncdeps stats td.json
 cncdeps tree td.json AUD.MIX --depth 2
 cncdeps dot td.json --edge contains --out td.dot
 cncdeps mermaid td.json --out td.mmd
+cncdeps diff before.json td.json
 cncdepview td.json
+
+# Batch conversion and remaining formats
+cncconvert assets out/
+cncassets meg list MAPS.MEG
+cncassets map info scenario.ini
+cncassets fnt render font.fnt font.png
+cncassets shp build unit.shp --palette game.pal frame0.png
+cncassets aud encode horn.wav horn.aud
+cncassets vqa encode frames intro.vqa --palette game.pal
 ```
 
 ## GUI keys
 
 `cncviewer`: arrows/PgUp/PgDn select, Enter preview, Space play/pause, `s`
-save current frame, Esc close, `q` quit; drag a file onto the window or pass
-it as the argument.
+save current frame, `p` paint mode (Shape only; `[`/`]` cycle palette
+index), `a` export-all frames, `r` reopen last path, `/` search list
+labels, `F2` toggle font scale 1x/2x, Esc close, `q` quit; drag a file
+onto the window or pass it as the argument. AUD playback uses rodio
+in-process with a temp-WAV child-player fallback.
 
-`cncdepview`: arrows/WASD pan, `+`/`-` zoom, click a node to select and
-preview it (metadata plus image, animation/video playback, audio waveform with
-playback, or palette swatches), `p` play/pause, `x` export the current still
-to `cncdepview_preview.png`, `Esc` close preview, `f` focus the selected
-node's neighbourhood, `n` cycle archives, `t`/`g` layered/spring layout, `k`
-cycle edge filter, `/` search (Enter jumps), `r` reset view, `q` quit. Big
+`cncdepview`: arrows/WASD pan, `+`/`-`/mouse-wheel zoom, click a node to
+select and preview it (metadata plus image, animation/video playback,
+audio waveform with playback, or palette swatches), `p` play/pause, `x`
+export the current still to a unique
+`cncdepview_preview_{epoch_millis}_{counter}.png`, `Esc` close preview,
+`f` focus the selected node's neighbourhood, `n` cycle archives,
+`t`/`g` layered/spring layout, `k`/`K` cycle edge filter forward/reverse,
+`j` cycle node-kind filter, `l` toggle log panel, `v` toggle preview
+panel, `/` search (Enter jumps), `r` reset view, `q` quit. Big
 graphs open focused on the first archive at a readable zoom. Large categories
 under an archive collapse into `Kind xN` group nodes (e.g. `Shape x262`); click
 one to expand its members (up to 300) and click again to collapse. Each layer
@@ -151,6 +171,13 @@ crates/gui       `cncviewer`
 crates/deps      dependency graph model, scanner, INI resolution, exporters
 crates/depcli    `cncdeps`
 crates/depgui    `cncdepview`
+crates/fnt       FNT v3 font decode + glyph atlas render
+crates/convert   `cncconvert` standalone batch converter binary
+crates/map       scenario MAP (INI+BIN) load/parse
+crates/meg       MEG archive read/extract
+crates/batch     shared recursive batch-conversion core
+crates/audio-backend  shared AUD playback (rodio primary, temp-WAV child fallback)
+crates/tileset   TD/RA terrain tileset decode + render
 ```
 
 ## Prerequisites

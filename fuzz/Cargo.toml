@@ -1,0 +1,112 @@
+[package]
+name = "cnc-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+cnc-imaging = { path = "../crates/imaging" }
+cnc-shp = { path = "../crates/shp" }
+cnc-mix = { path = "../crates/mix" }
+cnc-aud = { path = "../crates/aud" }
+cnc-vqa = { path = "../crates/vqa" }
+cnc-lcw-decode = { path = "../crates/lcw" }
+cnc-tileset = { path = "../crates/tileset" }
+cnc-deps = { path = "../crates/deps" }
+cnc-fnt = { path = "../crates/fnt" }
+cnc-map = { path = "../crates/map" }
+cnc-meg = { path = "../crates/meg" }
+
+[[bin]]
+name = "imaging_load_image"
+path = "fuzz_targets/imaging_load_image.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "shp_decode"
+path = "fuzz_targets/shp_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "mix_open"
+path = "fuzz_targets/mix_open.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "aud_decode"
+path = "fuzz_targets/aud_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "vqa_decode"
+path = "fuzz_targets/vqa_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "wsa_decode"
+path = "fuzz_targets/wsa_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "lcw_uncompress"
+path = "fuzz_targets/lcw_uncompress.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "tileset_decode"
+path = "fuzz_targets/tileset_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "deps_from_json"
+path = "fuzz_targets/deps_from_json.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fnt_decode"
+path = "fuzz_targets/fnt_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "map_parse"
+path = "fuzz_targets/map_parse.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "png_decode"
+path = "fuzz_targets/png_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "meg_ch"
+path = "fuzz_targets/meg_ch.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "ted_parse"
+path = "fuzz_targets/ted_parse.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "map_pack"
+path = "fuzz_targets/map_pack.rs"
+test = false
+doc = false

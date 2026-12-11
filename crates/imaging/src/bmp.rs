@@ -12,12 +12,8 @@ pub fn read_bmp(bytes: &[u8]) -> Result<Image, ImageError> {
         return Err(ImageError::Truncated);
     }
     let dib = 14usize;
-    let dib_header_size = u32::from_le_bytes([
-        bytes[dib],
-        bytes[dib + 1],
-        bytes[dib + 2],
-        bytes[dib + 3],
-    ]) as usize;
+    let dib_header_size =
+        u32::from_le_bytes([bytes[dib], bytes[dib + 1], bytes[dib + 2], bytes[dib + 3]]) as usize;
 
     let width = i32::from_le_bytes([
         bytes[dib + 4],
@@ -34,7 +30,7 @@ pub fn read_bmp(bytes: &[u8]) -> Result<Image, ImageError> {
     let bits_per_pixel = u16::from_le_bytes([bytes[dib + 14], bytes[dib + 15]]);
 
     let width_u = width.max(0) as u32;
-    let height_u = height.unsigned_abs() as u32;
+    let height_u = height.unsigned_abs();
     let bpp = bits_per_pixel as usize;
 
     let rgba_len = checked_rgba_len(width_u, height_u)?;
@@ -45,10 +41,10 @@ pub fn read_bmp(bytes: &[u8]) -> Result<Image, ImageError> {
             let palette_start = 14 + dib_header_size;
             let mut palette = [0u8; 768];
             let palette_entries = 256usize;
-            let pal_data_end = palette_start + (palette_entries * 4) as usize;
+            let pal_data_end = palette_start + (palette_entries * 4);
             if pal_data_end <= bytes.len() {
                 for i in 0..palette_entries {
-                    let idx = palette_start + (i * 4) as usize;
+                    let idx = palette_start + (i * 4);
                     let b_val = bytes[idx];
                     let g_val = bytes[idx + 1];
                     let r_val = bytes[idx + 2];
@@ -60,7 +56,11 @@ pub fn read_bmp(bytes: &[u8]) -> Result<Image, ImageError> {
             let row_stride = row_stride(width_u, bpp);
             let bottom_up = height > 0;
             for fy in 0..height_u as usize {
-                let dest_y = if bottom_up { height_u as usize - 1 - fy } else { fy };
+                let dest_y = if bottom_up {
+                    height_u as usize - 1 - fy
+                } else {
+                    fy
+                };
                 let row_offset = data_offset + (fy * row_stride);
                 for x in 0..width_u as usize {
                     let bi = row_offset + x;
@@ -85,7 +85,11 @@ pub fn read_bmp(bytes: &[u8]) -> Result<Image, ImageError> {
             let row_stride = row_stride(width_u, bpp);
             let bottom_up = height > 0;
             for fy in 0..height_u as usize {
-                let dest_y = if bottom_up { height_u as usize - 1 - fy } else { fy };
+                let dest_y = if bottom_up {
+                    height_u as usize - 1 - fy
+                } else {
+                    fy
+                };
                 let row_start = data_offset + (fy * row_stride);
                 for x in 0..width_u as usize {
                     let bi = row_start + x * 3;
@@ -109,7 +113,11 @@ pub fn read_bmp(bytes: &[u8]) -> Result<Image, ImageError> {
             let row_stride = row_stride(width_u, bpp);
             let bottom_up = height > 0;
             for fy in 0..height_u as usize {
-                let dest_y = if bottom_up { height_u as usize - 1 - fy } else { fy };
+                let dest_y = if bottom_up {
+                    height_u as usize - 1 - fy
+                } else {
+                    fy
+                };
                 let row_start = data_offset + (fy * row_stride);
                 for x in 0..width_u as usize {
                     let bi = row_start + x * 4;
@@ -193,7 +201,7 @@ pub fn save_bmp(path: &Path, rgba: &[u8], width: u32, height: u32) -> io::Result
 }
 
 fn row_stride(width: u32, bpp: usize) -> usize {
-    ((width as usize * bpp + 31) / 32) * 4
+    (width as usize * bpp).div_ceil(32) * 4
 }
 
 #[cfg(test)]

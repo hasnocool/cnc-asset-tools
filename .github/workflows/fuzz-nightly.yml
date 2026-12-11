@@ -1,0 +1,96 @@
+name: Fuzz Nightly
+
+on:
+  schedule:
+    # Nightly, 04:17 UTC.
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Fuzz each target (60s each)
+        working-directory: fuzz
+        env:
+          RUSTUP_TOOLCHAIN: nightly
+        run: |
+          set -euo pipefail
+          for target in fuzz_targets/*.rs; do
+            name="$(basename "$target" .rs)"
+            echo "=== fuzzing $name ==="
+            cargo fuzz run "$name" -- -max_total_time=60 -max_len=65536 -timeout=10
+          done
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: |
+            fuzz/artifacts/**
+            fuzz/corpus/**
+          if-no-files-found: ignore
+
+  # Real-asset smoke: only meaningful where a game install exists.
+  # Hosted runners have no install, so this job checks for the
+  # CNC_STEAM_DATA variable (set it to the install path on a self-hosted
+  # runner, and switch runs-on to that runner) and skips cleanly when absent.
+  real-asset-smoke:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for real asset data
+        id: check-data
+        env:
+          CNC_STEAM_DATA: ${{ vars.CNC_STEAM_DATA }}
+        run: |
+          if [ -n "${CNC_STEAM_DATA:-}" ] && [ -d "$CNC_STEAM_DATA" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "CNC_STEAM_DATA not set or not a directory; skipping real-asset smoke."
+          fi
+
+      - name: Smoke decoders against real assets
+        if: steps.check-data.outputs.present == 'true'
+        env:
+          CNC_STEAM_DATA: ${{ vars.CNC_STEAM_DATA }}
+        run: |
+          set -uo pipefail
+          cargo build --release -p cnc-asset-tools
+          bin=./target/release/cncassets
+          mix_ok=0; mix_fail=0; loose_ok=0; loose_fail=0
+          # Every MIX archive in the install (bounded): list its index.
+          while IFS= read -r -d '' mix; do
+            if "$bin" mix list "$mix" >/dev/null 2>&1; then
+              mix_ok=$((mix_ok + 1))
+            else
+              mix_fail=$((mix_fail + 1))
+              echo "mix list failed: $mix"
+            fi
+          done < <(find "$CNC_STEAM_DATA" -iname '*.mix' -print0 | head -z -n 100)
+          # Loose assets (bounded per type): inspect sniffs and decodes headers.
+          for ext in vqa aud shp; do
+            while IFS= read -r -d '' f; do
+              if "$bin" inspect "$f" >/dev/null 2>&1; then
+                loose_ok=$((loose_ok + 1))
+              else
+                loose_fail=$((loose_fail + 1))
+                echo "inspect failed: $f"
+              fi
+            done < <(find "$CNC_STEAM_DATA" -iname "*.${ext}" -print0 | head -z -n 50)
+          done
+          echo "real-asset smoke summary: mix ok=${mix_ok} fail=${mix_fail}; loose(.vqa/.aud/.shp) ok=${loose_ok} fail=${loose_fail}"

@@ -15,6 +15,11 @@
 //!
 //! The optional embedded palette (flag bit) is skipped, as the games do.
 //! Frames are paletted index maps; index 0 is transparent in `render`.
+//!
+//! [`encode`] writes the deterministic subset: frame 0 as LCW (`0x80`) via
+//! `cnc_lcw_decode::compress`, later frames as raw XOR-chain (`0x20`) deltas
+//! against the previous frame (the decoder applies XOR frames as raw delta
+//! commands, not LCW-wrapped). No embedded palette, no `0x40` references.
 #[derive(Debug)]
 pub enum ShpError {
     BadMagic,
@@ -39,9 +44,9 @@ impl std::error::Error for ShpError {}
 pub const MAX_TOTAL_PIXELS: u64 = 268_435_456;
 
 fn check_total_budget(frames: usize, pixels: usize) -> Result<(), ShpError> {
-    let total = (frames as u64).checked_mul(pixels as u64).ok_or_else(|| {
-        ShpError::Unsupported("total decoded pixels overflow".into())
-    })?;
+    let total = (frames as u64)
+        .checked_mul(pixels as u64)
+        .ok_or_else(|| ShpError::Unsupported("total decoded pixels overflow".into()))?;
     if total > MAX_TOTAL_PIXELS {
         return Err(ShpError::Unsupported(format!(
             "total decoded {total} pixels exceeds {MAX_TOTAL_PIXELS}"
@@ -165,7 +170,7 @@ pub fn decode(bytes: &[u8]) -> Result<Shape, ShpError> {
                         entry.reference
                     )));
                 };
-                xor_delta(&data, &mut buf)?;
+                xor_delta(data, &mut buf)?;
                 buf
             }
             0x20 => {
@@ -179,22 +184,15 @@ pub fn decode(bytes: &[u8]) -> Result<Shape, ShpError> {
                 }
                 // SHP XOR frames are raw XOR-delta commands (not LCW-wrapped).
                 let data = &bytes[entry.offset..end];
-                let Some(mut buf) = i
-                    .checked_sub(1)
-                    .and_then(|p| out_frames[p].clone())
-                else {
+                let Some(mut buf) = i.checked_sub(1).and_then(|p| out_frames[p].clone()) else {
                     return Err(ShpError::Unsupported(
                         "xor chain without a previous frame".into(),
                     ));
                 };
-                xor_delta(&data, &mut buf)?;
+                xor_delta(data, &mut buf)?;
                 buf
             }
-            other => {
-                return Err(ShpError::Unsupported(format!(
-                    "frame format {other:#04x}"
-                )))
-            }
+            other => return Err(ShpError::Unsupported(format!("frame format {other:#04x}"))),
         };
         if frame.len() < pixels {
             return Err(ShpError::Truncated);
@@ -216,6 +214,161 @@ pub fn decode(bytes: &[u8]) -> Result<Shape, ShpError> {
         height,
         frames,
     })
+}
+
+/// Encode `shape` as a TD/RA SHP.
+///
+/// Deterministic policy:
+/// * Header: `x = y = 0` ([`Shape`] carries no offset), `flags = 0` (no
+///   embedded palette), `delta_size = width * height` saturated to
+///   `u16::MAX` (the decoder ignores this field; existing writers set it to
+///   the frame pixel count).
+/// * Frame 0: LCW (`0x80`) via `cnc_lcw_decode::compress` (literal-only).
+/// * Frame `i > 0`: raw XOR-chain (`0x20`) delta against frame `i - 1`,
+///   emitted with [`xor_delta_encode`]. The decoder feeds XOR frame bytes
+///   straight to `xor_delta` (not LCW), so the delta is stored raw.
+/// * Entry rows: `reference`/`reference_format` = 0 for both formats used
+///   here (`0x40` is never emitted). The two sentinel rows are the
+///   end-of-data offset (format 0) and all-zero, matching the `frames + 2`
+///   table the decoder reads; the first sentinel's offset bounds the last
+///   frame's delta slice.
+/// * `remap` tables are not written (TD/RA SHP has none).
+///
+/// Errors (`ShpError::Unsupported`): no frames, zero width/height, more
+/// than `u16::MAX` frames, a frame whose `indices` length is not
+/// `width * height`, frames over the decoder's 16M-pixel / total budgets,
+/// or a data offset exceeding the 24-bit entry field.
+pub fn encode(shape: &Shape) -> Result<Vec<u8>, ShpError> {
+    if shape.frames.is_empty() {
+        return Err(ShpError::Unsupported("encode: shape has no frames".into()));
+    }
+    if shape.width == 0 || shape.height == 0 {
+        return Err(ShpError::Unsupported(format!(
+            "encode: zero dimension {}x{}",
+            shape.width, shape.height
+        )));
+    }
+    if shape.frames.len() > u16::MAX as usize {
+        return Err(ShpError::Unsupported(format!(
+            "encode: {} frames exceeds u16 header field",
+            shape.frames.len()
+        )));
+    }
+    let pixels = (shape.width as usize)
+        .checked_mul(shape.height as usize)
+        .ok_or_else(|| ShpError::Unsupported("encode: frame pixel count overflow".into()))?;
+    if pixels > 16_000_000 {
+        return Err(ShpError::Unsupported(format!(
+            "encode: frame {}x{} exceeds 16M pixels",
+            shape.width, shape.height
+        )));
+    }
+    check_total_budget(shape.frames.len(), pixels)?;
+    for (i, frame) in shape.frames.iter().enumerate() {
+        if frame.indices.len() != pixels {
+            return Err(ShpError::Unsupported(format!(
+                "encode: frame {i} has {} indices, expected {pixels} ({}x{})",
+                frame.indices.len(),
+                shape.width,
+                shape.height
+            )));
+        }
+    }
+
+    let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(shape.frames.len());
+    let mut first = Vec::new();
+    cnc_lcw_decode::compress(&shape.frames[0].indices, &mut first)
+        .map_err(|e| ShpError::Unsupported(format!("encode: LCW compress frame 0: {e}")))?;
+    blobs.push(first);
+    for i in 1..shape.frames.len() {
+        blobs.push(xor_delta_encode(
+            &shape.frames[i - 1].indices,
+            &shape.frames[i].indices,
+        ));
+    }
+
+    let data_start = 14 + (shape.frames.len() + 2) * 8;
+    let mut offsets: Vec<usize> = Vec::with_capacity(blobs.len());
+    let mut pos = data_start;
+    for blob in &blobs {
+        if pos > 0x00FF_FFFF {
+            return Err(ShpError::Unsupported(format!(
+                "encode: data offset {pos:#x} exceeds 24-bit entry field"
+            )));
+        }
+        offsets.push(pos);
+        pos += blob.len();
+    }
+    if pos > 0x00FF_FFFF {
+        return Err(ShpError::Unsupported(format!(
+            "encode: data offset {pos:#x} exceeds 24-bit entry field"
+        )));
+    }
+
+    let delta_size = pixels.min(u16::MAX as usize) as u16;
+    let mut out: Vec<u8> = Vec::with_capacity(pos);
+    out.extend_from_slice(&(shape.frames.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // x
+    out.extend_from_slice(&0u16.to_le_bytes()); // y
+    out.extend_from_slice(&shape.width.to_le_bytes());
+    out.extend_from_slice(&shape.height.to_le_bytes());
+    out.extend_from_slice(&delta_size.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // flags: no embedded palette
+    for (i, off) in offsets.iter().enumerate() {
+        let format: u32 = if i == 0 { 0x80 } else { 0x20 };
+        out.extend_from_slice(&((*off as u32) | (format << 24)).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // reference + reference_format
+    }
+    out.extend_from_slice(&(pos as u32).to_le_bytes()); // sentinel: end offset
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // sentinel: zero row
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for blob in &blobs {
+        out.extend_from_slice(blob);
+    }
+    Ok(out)
+}
+
+/// Encode the raw XOR delta turning `prev` into `curr` (same length), in the
+/// command language `xor_delta` consumes: short skips (`0x80 | n`, n in
+/// 1..=127) over equal runs, short literal XOR runs (count byte < 0x80
+/// followed by `prev ^ curr` bytes) over differing runs, both chunked at
+/// 127, terminated by `0x80, 0, 0`. Identical inputs encode to the
+/// terminator alone.
+fn xor_delta_encode(prev: &[u8], curr: &[u8]) -> Vec<u8> {
+    debug_assert_eq!(prev.len(), curr.len());
+    let mut out = Vec::new();
+    let mut dp = 0usize;
+    let mut i = 0usize;
+    while i < prev.len() {
+        if prev[i] == curr[i] {
+            i += 1;
+            continue;
+        }
+        let mut gap = i - dp;
+        while gap > 0 {
+            let n = gap.min(127);
+            out.push(0x80 | n as u8);
+            gap -= n;
+            dp += n;
+        }
+        let start = i;
+        while i < prev.len() && prev[i] != curr[i] {
+            i += 1;
+        }
+        let mut k = start;
+        while k < i {
+            let n = (i - k).min(127);
+            out.push(n as u8);
+            for t in k..k + n {
+                out.push(prev[t] ^ curr[t]);
+            }
+            k += n;
+            dp += n;
+        }
+    }
+    out.extend_from_slice(&[0x80, 0, 0]);
+    out
 }
 
 /// Decompress `data` with LCW, then pad/truncate to `pixels` bytes (plus
@@ -259,7 +412,7 @@ fn xor_delta(src: &[u8], dest: &mut [u8]) -> Result<(), ShpError> {
                     2 => {
                         for _ in 0..count {
                             if dp >= dest.len() || sp >= src.len() {
-                                                return Err(ShpError::Truncated);
+                                return Err(ShpError::Truncated);
                             }
                             dest[dp] ^= src[sp];
                             dp += 1;
@@ -274,7 +427,7 @@ fn xor_delta(src: &[u8], dest: &mut [u8]) -> Result<(), ShpError> {
                         sp += 1;
                         for _ in 0..count {
                             if dp >= dest.len() {
-                                                return Err(ShpError::Truncated);
+                                return Err(ShpError::Truncated);
                             }
                             dest[dp] ^= value;
                             dp += 1;
@@ -437,7 +590,7 @@ mod tests {
         let f1 = vec![2u8; 16];
         // XOR delta turning all 1s into all 2s: set 16 bytes to 3.
         // Big command: count 16, kind 3 (repeat value), value 3, then end.
-        let mut delta = vec![0x80, 0x10, 0xC0, 3, 0x80, 0, 0];
+        let delta = vec![0x80, 0x10, 0xC0, 3, 0x80, 0, 0];
         // Build the SHP by hand with one LCW frame and one XOR-chain frame.
         let n = 2usize;
         let table_len = (n + 2) * 8;
@@ -518,6 +671,107 @@ mod tests {
             Err(ShpError::Unsupported(_))
         ));
         assert!(check_total_budget(2, 16).is_ok());
+    }
+    fn shape_of(width: u16, height: u16, frames: Vec<Vec<u8>>) -> Shape {
+        Shape {
+            width,
+            height,
+            frames: frames
+                .into_iter()
+                .map(|indices| ShapeFrame {
+                    remap: None,
+                    indices,
+                })
+                .collect(),
+        }
+    }
+
+    fn assert_roundtrip(shape: &Shape) {
+        let bytes = encode(shape).unwrap();
+        let back = decode(&bytes).unwrap();
+        assert_eq!(back.width, shape.width);
+        assert_eq!(back.height, shape.height);
+        assert_eq!(back.frame_count(), shape.frames.len());
+        for (got, want) in back.frames.iter().zip(shape.frames.iter()) {
+            assert_eq!(got.indices, want.indices);
+        }
+    }
+
+    #[test]
+    fn encode_roundtrip_single_frame_8x8() {
+        let f: Vec<u8> = (0..64).map(|i| (i * 7 + 3) as u8).collect();
+        assert_roundtrip(&shape_of(8, 8, vec![f]));
+    }
+
+    #[test]
+    fn encode_roundtrip_three_frames_with_identical_consecutive() {
+        let f0: Vec<u8> = (0..64).map(|i| (i * 3) as u8).collect();
+        let f1 = f0.clone(); // delta = 0 edge: terminator-only XOR frame
+        let mut f2 = f0.clone();
+        f2[0] ^= 0xFF;
+        f2[32] = 99;
+        f2[63] ^= 1;
+        let shape = shape_of(8, 8, vec![f0, f1, f2]);
+        let bytes = encode(&shape).unwrap();
+        // Header policy: frames, delta_size = w*h, flags = 0.
+        assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), 3);
+        assert_eq!(u16::from_le_bytes([bytes[10], bytes[11]]), 64);
+        assert_eq!(u16::from_le_bytes([bytes[12], bytes[13]]), 0);
+        // Entry formats: LCW first, XOR-chain after; sentinel bounds EOF.
+        assert_eq!(bytes[14 + 3], 0x80);
+        assert_eq!(bytes[14 + 8 + 3], 0x20);
+        assert_eq!(bytes[14 + 16 + 3], 0x20);
+        let sentinel = u32::from_le_bytes([
+            bytes[14 + 24],
+            bytes[14 + 25],
+            bytes[14 + 26],
+            bytes[14 + 27],
+        ]);
+        assert_eq!(sentinel as usize, bytes.len());
+        assert_roundtrip(&shape);
+    }
+
+    #[test]
+    fn encode_roundtrip_long_runs_and_gaps() {
+        // 32x32: differing run >127, equal gap >127, differing tail.
+        let mut f1 = vec![5u8; 1024];
+        f1[..300].fill(9);
+        f1[700..1024].fill(6);
+        let mut f2 = f1.clone();
+        f2[1023] = 42;
+        assert_roundtrip(&shape_of(32, 32, vec![vec![5u8; 1024], f1, f2]));
+    }
+
+    #[test]
+    fn encode_rejects_empty_frames() {
+        assert!(matches!(
+            encode(&shape_of(8, 8, vec![])),
+            Err(ShpError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn encode_rejects_zero_dimension() {
+        assert!(matches!(
+            encode(&shape_of(0, 8, vec![vec![]])),
+            Err(ShpError::Unsupported(_))
+        ));
+        assert!(matches!(
+            encode(&shape_of(8, 0, vec![vec![]])),
+            Err(ShpError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn encode_rejects_frame_length_mismatch() {
+        assert!(matches!(
+            encode(&shape_of(8, 8, vec![vec![0u8; 63]])),
+            Err(ShpError::Unsupported(_))
+        ));
+        assert!(matches!(
+            encode(&shape_of(8, 8, vec![vec![0u8; 64], vec![0u8; 65]])),
+            Err(ShpError::Unsupported(_))
+        ));
     }
 
     #[test]

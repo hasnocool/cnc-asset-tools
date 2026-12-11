@@ -1,7 +1,14 @@
-//! Embedded public-domain 8x8 font (from dhepper/font8x8, BASIC_LEGACY slice),
-//! glyphs for ASCII 32..=126, row-major, bit i (LSB-first) = column from left.
+//! Shared 8x8 ASCII glyph table (public-domain font8x8_basic style,
+//! dhepper/font8x8 BASIC_LEGACY slice), glyphs for ASCII 32..=126.
+//! Each glyph is 8 rows; bit 0 (LSB) of a row byte is the leftmost pixel.
+//! Callers that historically extracted MSB-first keep doing so at the
+//! call site; this module defines the canonical byte values only.
+
+pub const GLYPH_W: u32 = 8;
+pub const GLYPH_H: u32 = 8;
 
 /// One glyph per ASCII char 32..=126: 8 rows, each a byte of 8 pixels (bit 0 = leftmost).
+#[rustfmt::skip]
 pub const FONT8X8: [[u8; 8]; 95] = [
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
     [0x18, 0x3C, 0x3C, 0x18, 0x18, 0x00, 0x18, 0x00],
@@ -97,14 +104,42 @@ pub const FONT8X8: [[u8; 8]; 95] = [
     [0x38, 0x0C, 0x0C, 0x07, 0x0C, 0x0C, 0x38, 0x00],
     [0x18, 0x18, 0x18, 0x00, 0x18, 0x18, 0x18, 0x00],
     [0x07, 0x0C, 0x0C, 0x38, 0x0C, 0x0C, 0x07, 0x00],
-    [0x6E, 0x3B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-];
+    [0x6E, 0x3B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],];
 
-/// Glyph rows for `c` if printable ASCII, else the `?` glyph.
+/// Glyph rows for `c` if printable ASCII (32..=126), else the `?` glyph.
 pub fn glyph(c: u8) -> &'static [u8; 8] {
     if (32..=126).contains(&c) {
         &FONT8X8[(c - 32) as usize]
     } else {
         &FONT8X8[(b'?' - 32) as usize]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_glyph_a_pattern() {
+        assert_eq!(
+            glyph(b'A'),
+            &[0x0C, 0x1E, 0x33, 0x33, 0x3F, 0x33, 0x33, 0x00]
+        );
+    }
+
+    #[test]
+    fn known_glyph_tilde_second_row() {
+        // Pins canonical table choice where the former gui/depgui copies differed.
+        assert_eq!(
+            glyph(b'~'),
+            &[0x6E, 0x3B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn space_is_blank_and_unknown_maps_to_question() {
+        assert!(glyph(b' ').iter().all(|&r| r == 0));
+        assert_eq!(glyph(0), glyph(b'?'));
+        assert_eq!(glyph(200), glyph(b'?'));
     }
 }

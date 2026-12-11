@@ -2,14 +2,13 @@
 //! (top-level or nested MIX entry), sniff/decode them, and drive playback.
 
 use crate::logging::Level;
+pub use cnc_audio_backend::{select_backend, AudioBackend};
+use cnc_audio_backend::{spawn_wav, try_rodio, write_temp_wav_with_prefix, RodioPlayer};
 use cnc_deps::{Graph, NodeKind};
 use cnc_imaging::Image;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::Child;
 use std::time::{Duration, Instant};
-
-static SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub struct Diag {
     pub level: Level,
@@ -18,16 +17,22 @@ pub struct Diag {
 
 pub struct Preview {
     pub title: String,
-    pub kind: NodeKind,
     pub meta: Vec<String>,
     pub media: Media,
     pub diagnostics: Vec<Diag>,
 }
 
+// Boxing the large variants would change the public `Media` API; variants
+// are constructed and matched in place, so the size difference is accepted.
+#[allow(clippy::large_enum_variant)]
 pub enum Media {
     Error(String),
-    Text { lines: Vec<String> },
-    Archive { entries: usize },
+    Text {
+        lines: Vec<String>,
+    },
+    Archive {
+        entries: usize,
+    },
     Image(Image),
     Anim {
         width: u32,
@@ -49,7 +54,7 @@ pub enum Media {
 
 impl Drop for Preview {
     fn drop(&mut self) {
-        // AudioTrack's own Drop stops the child and removes the temp WAV.
+        // AudioTrack's own Drop stops playback and removes the temp WAV.
     }
 }
 
@@ -64,6 +69,10 @@ pub struct AudioTrack {
     pub offset: Duration,
     /// When the current player process started (None when paused).
     pub started_at: Option<Instant>,
+    /// Backend that most recently started playback.
+    pub backend: AudioBackend,
+    /// Live in-process rodio player (primary backend).
+    rodio: Option<RodioPlayer>,
 }
 
 impl AudioTrack {
@@ -75,25 +84,22 @@ impl AudioTrack {
         channels: u8,
         autoplay: bool,
     ) -> AudioTrack {
-        let wav = tmp_path("wav");
-        let player = if autoplay {
-            let audio = cnc_aud::Audio::new(sample_rate, channels, samples.clone());
-            let _ = std::fs::write(&wav, cnc_aud::wav_bytes(&audio));
-            spawn_wav(&wav)
-        } else {
-            None
-        };
-        let playing = player.is_some();
-        AudioTrack {
+        let mut track = AudioTrack {
             samples,
             sample_rate,
             channels,
-            wav,
-            player,
-            playing,
+            wav: cnc_audio_backend::temp_path("cncdepview", "wav"),
+            player: None,
+            playing: false,
             offset: Duration::ZERO,
-            started_at: if playing { Some(Instant::now()) } else { None },
+            started_at: None,
+            backend: AudioBackend::None,
+            rodio: None,
+        };
+        if autoplay {
+            track.start();
         }
+        track
     }
 
     pub fn duration(&self) -> Duration {
@@ -116,6 +122,9 @@ impl AudioTrack {
 
     fn stop(&mut self) {
         self.offset = self.position(Instant::now());
+        if let Some(r) = &self.rodio {
+            r.pause();
+        }
         if let Some(mut p) = self.player.take() {
             let _ = p.kill();
             let _ = p.wait();
@@ -138,19 +147,53 @@ impl AudioTrack {
         if self.offset >= duration {
             self.offset = Duration::ZERO;
         }
-        if self.player.is_none() {
-            // Resume from the stored position by writing the remaining samples.
-            let start = self.resume_start_sample();
+        // Resume a still-loaded rodio player in place.
+        if let Some(r) = &self.rodio {
+            if !r.is_empty() {
+                let _ = r.seek(self.offset);
+                r.play();
+                self.started_at = Some(Instant::now());
+                self.playing = true;
+                self.backend = AudioBackend::Rodio;
+                return;
+            }
+        }
+        self.rodio = None;
+        let start = self.resume_start_sample();
+        let rodio_ok = match try_rodio(&self.samples, self.sample_rate, self.channels, start) {
+            Some(r) => {
+                self.rodio = Some(r);
+                true
+            }
+            None => false,
+        };
+        if !rodio_ok {
+            // Fallback: temp WAV + child player process.
             let audio = cnc_aud::Audio::new(
                 self.sample_rate,
                 self.channels,
                 self.samples[start..].to_vec(),
             );
-            let _ = std::fs::write(&self.wav, cnc_aud::wav_bytes(&audio));
-            self.player = spawn_wav(&self.wav);
+            match write_temp_wav_with_prefix("cncdepview", &cnc_aud::wav_bytes(&audio)) {
+                Ok(wav) => {
+                    if wav != self.wav {
+                        let _ = std::fs::remove_file(&self.wav);
+                        self.wav = wav;
+                    }
+                    self.player = spawn_wav(&self.wav);
+                }
+                Err(_) => {
+                    self.player = None;
+                }
+            }
         }
-        self.started_at = if self.player.is_some() { Some(Instant::now()) } else { None };
-        self.playing = self.player.is_some();
+        self.backend = select_backend(rodio_ok, self.player.is_some());
+        self.playing = self.backend != AudioBackend::None;
+        self.started_at = if self.playing {
+            Some(Instant::now())
+        } else {
+            None
+        };
     }
 
     pub fn toggle(&mut self) {
@@ -176,15 +219,23 @@ impl Preview {
             Media::Text { lines } => format!("text, {} line(s)", lines.len()),
             Media::Archive { entries } => format!("MIX archive: {entries} entries"),
             Media::Image(img) => format!("image {}x{}", img.width, img.height),
-            Media::Anim { width, height, frames, fps, .. } => {
-                format!("animation {width}x{height}, {} frames @ {fps:.1} fps", frames.len())
+            Media::Anim {
+                width,
+                height,
+                frames,
+                fps,
+                ..
+            } => {
+                format!(
+                    "animation {width}x{height}, {} frames @ {fps:.1} fps",
+                    frames.len()
+                )
             }
             Media::Audio(t) => format!(
                 "audio {} Hz, {} ch, {:.2}s",
                 t.sample_rate,
                 t.channels,
-                t.samples.len() as f64
-                    / (t.sample_rate as f64 * t.channels.max(1) as f64)
+                t.samples.len() as f64 / (t.sample_rate as f64 * t.channels.max(1) as f64)
             ),
             Media::Palette(_) => "palette: 256 colors".to_string(),
         }
@@ -202,7 +253,6 @@ impl Preview {
         meta.push("click the group node again to collapse".into());
         Preview {
             title: label.to_string(),
-            kind,
             meta,
             media: Media::Text { lines: Vec::new() },
             diagnostics: Vec::new(),
@@ -237,16 +287,32 @@ impl Preview {
         let media = match decode(graph, idx, &mut meta, autoplay, &mut diagnostics) {
             Ok(m) => m,
             Err(e) => {
-                diagnostics.push(Diag { level: Level::Error, msg: format!("decode failed: {e}") });
+                diagnostics.push(Diag {
+                    level: Level::Error,
+                    msg: format!("decode failed: {e}"),
+                });
                 Media::Error(e)
             }
         };
-        Preview { title, kind: node.kind, meta, media, diagnostics }
+        Preview {
+            title,
+            meta,
+            media,
+            diagnostics,
+        }
     }
 
     /// Advance animation; returns true when a redraw is needed.
     pub fn tick(&mut self, now: Instant) -> bool {
-        if let Media::Anim { frames, fps, frame, playing, next, .. } = &mut self.media {
+        if let Media::Anim {
+            frames,
+            fps,
+            frame,
+            playing,
+            next,
+            ..
+        } = &mut self.media
+        {
             if !*playing || frames.is_empty() {
                 return false;
             }
@@ -276,7 +342,11 @@ impl Preview {
 
     pub fn next_tick(&self) -> Option<Instant> {
         match &self.media {
-            Media::Anim { playing: true, next, .. } => Some(*next),
+            Media::Anim {
+                playing: true,
+                next,
+                ..
+            } => Some(*next),
             Media::Audio(track) if track.playing => {
                 Some(Instant::now() + Duration::from_millis(50))
             }
@@ -294,7 +364,12 @@ impl Preview {
 
     pub fn toggle_play(&mut self) {
         match &mut self.media {
-            Media::Anim { playing, next, audio, .. } => {
+            Media::Anim {
+                playing,
+                next,
+                audio,
+                ..
+            } => {
                 *playing = !*playing;
                 *next = Instant::now();
                 if let Some(track) = audio {
@@ -312,72 +387,145 @@ impl Preview {
 
     pub fn palette_for(&self, frame: usize) -> Option<[u8; 768]> {
         match &self.media {
-            Media::Anim { palettes, fallback, .. } => palettes
-                .get(frame)
-                .and_then(|p| *p)
-                .or(*fallback),
+            Media::Anim {
+                palettes, fallback, ..
+            } => palettes.get(frame).and_then(|p| *p).or(*fallback),
             _ => None,
         }
     }
 }
 
-fn tmp_path(ext: &str) -> PathBuf {
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "cncdepview-{}-{}-{n}.{ext}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    ))
+/// Structured source reference parsed from a node detail string.
+///
+/// Detail formats generated by `cnc-deps` scan:
+/// - loose file: `loose:<path> size=<n>` (path may contain `:`)
+/// - archive entry: `<path>:<id>[!<nested id>...] offset=<n> size=<n>`
+///   (ids decimal; path may contain `:`)
+/// - archive INI entry: `<path>!<id:08X>` (id hex, zero-padded to 8)
+/// - plain path (fallback)
+enum SourceRef<'a> {
+    Loose(&'a str),
+    Archive { root: &'a str, ids: Vec<u32> },
+    Plain(&'a str),
 }
 
-/// Split a node detail into the archive bytes behind it. Detail format:
-/// `<root MIX path>:<entry id>[!<nested id>...] offset=... size=...`.
-pub fn load_bytes(graph: &Graph, idx: usize) -> Result<Vec<u8>, String> {
-    let node = &graph.nodes[idx];
-    let detail = node.detail.split(" [").next().unwrap_or("");
+fn parse_source_ref(detail: &str) -> Result<SourceRef<'_>, String> {
+    let detail = detail.split(" [").next().unwrap_or("");
     if detail.is_empty() {
         return Err("no source path in node detail".into());
     }
-    let head = detail.split_once(" offset=").map(|(h, _)| h).unwrap_or(detail);
-    let Some((root, chain)) = head.split_once(':') else {
-        return std::fs::read(head).map_err(|e| format!("{}: {e}", node.detail));
+    if let Some(rest) = detail.strip_prefix("loose:") {
+        let path = match rest.rfind(" size=") {
+            Some(pos) => {
+                let tail = rest[pos + 6..].trim();
+                if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+                    &rest[..pos]
+                } else {
+                    rest
+                }
+            }
+            None => rest,
+        };
+        return Ok(SourceRef::Loose(path));
+    }
+    let (head, has_offset) = match detail.split_once(" offset=") {
+        Some((h, _)) => (h, true),
+        None => (detail, false),
     };
-    let mut ids = Vec::new();
-    for part in chain.split('!') {
-        let id: u32 = part
-            .trim()
-            .parse()
-            .map_err(|_| format!("bad entry id '{part}'"))?;
-        ids.push(id);
-    }
-    if ids.is_empty() {
-        return Err("empty entry chain".into());
-    }
-    let mut archive = cnc_mix::MixArchive::open(Path::new(root.trim()))
-        .map_err(|e| format!("{root}: {e:?}"))?;
-    for (pos, id) in ids.iter().enumerate() {
-        let bytes = archive
-            .read(*id)
-            .ok_or_else(|| format!("entry {id:08X} missing from {root}"))?
-            .to_vec();
-        if pos + 1 == ids.len() {
-            return Ok(bytes);
+    fn colon_chain(head: &str) -> Option<(&str, Vec<u32>)> {
+        let (root, chain) = head.rsplit_once(':')?;
+        if root.is_empty() || chain.is_empty() {
+            return None;
         }
-        archive = cnc_mix::MixArchive::from_data(bytes)
-            .map_err(|e| format!("nested MIX {:08X}: {e:?}", *id))?;
+        let mut ids = Vec::new();
+        for part in chain.split('!') {
+            ids.push(part.trim().parse::<u32>().ok()?);
+        }
+        if ids.is_empty() {
+            None
+        } else {
+            Some((root, ids))
+        }
     }
-    Err("nested chain read failed".into())
+    if has_offset {
+        if let Some((root, ids)) = colon_chain(head) {
+            return Ok(SourceRef::Archive { root, ids });
+        }
+    }
+    if !has_offset {
+        if let Some((root, id_text)) = head.rsplit_once('!') {
+            let id_text = id_text.trim();
+            if !root.is_empty()
+                && id_text.len() == 8
+                && id_text.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                if let Ok(id) = u32::from_str_radix(id_text, 16) {
+                    return Ok(SourceRef::Archive {
+                        root,
+                        ids: vec![id],
+                    });
+                }
+            }
+        }
+    }
+    if let Some((root, ids)) = colon_chain(head) {
+        return Ok(SourceRef::Archive { root, ids });
+    }
+    if head.contains(':') {
+        let chain = head.rsplit_once(':').unwrap().1;
+        let bad = chain
+            .split('!')
+            .find(|p| p.trim().parse::<u32>().is_err())
+            .unwrap_or(chain);
+        return Err(format!("bad entry id '{bad}'"));
+    }
+    Ok(SourceRef::Plain(head))
+}
+
+/// Split a node detail into the archive bytes behind it. See
+/// [`parse_source_ref`] for the detail formats.
+pub fn load_bytes(graph: &Graph, idx: usize) -> Result<Vec<u8>, String> {
+    let node = &graph.nodes[idx];
+    match parse_source_ref(&node.detail)? {
+        SourceRef::Loose(path) | SourceRef::Plain(path) => {
+            std::fs::read(path).map_err(|e| format!("{}: {e}", node.detail))
+        }
+        SourceRef::Archive { root, ids } => {
+            if ids.is_empty() {
+                return Err("empty entry chain".into());
+            }
+            let mut archive = cnc_mix::MixArchive::open(Path::new(root.trim()))
+                .map_err(|e| format!("{root}: {e:?}"))?;
+            for (pos, id) in ids.iter().enumerate() {
+                let bytes = archive
+                    .read(*id)
+                    .ok_or_else(|| format!("entry {id:08X} missing from {root}"))?
+                    .to_vec();
+                if pos + 1 == ids.len() {
+                    return Ok(bytes);
+                }
+                archive = cnc_mix::MixArchive::from_data(bytes)
+                    .map_err(|e| format!("nested MIX {:08X}: {e:?}", *id))?;
+            }
+            Err("nested chain read failed".into())
+        }
+    }
 }
 
 fn best_palette(graph: &Graph, idx: usize) -> Option<[u8; 768]> {
     let node = &graph.nodes[idx];
-    let prefix = node
-        .detail
-        .split_once(':')
-        .map(|(p, _)| p)
-        .or_else(|| node.detail.split_once('!').map(|(p, _)| p))
-        .unwrap_or("");
-    let mut read_pal = |i: usize| -> Option<[u8; 768]> {
+    let prefix = match parse_source_ref(&node.detail) {
+        Ok(SourceRef::Loose(_)) => "loose",
+        Ok(SourceRef::Archive { root, .. }) => root,
+        Ok(SourceRef::Plain(p)) => p,
+        Err(_) => node
+            .detail
+            .split_once(':')
+            .map(|(p, _)| p)
+            .or_else(|| node.detail.split_once('!').map(|(p, _)| p))
+            .unwrap_or(""),
+    };
+    let read_pal = |i: usize| -> Option<[u8; 768]> {
         if let Ok(bytes) = load_bytes(graph, i) {
             if bytes.len() >= 768 {
                 let mut pal = [0u8; 768];
@@ -411,7 +559,10 @@ fn best_palette(graph: &Graph, idx: usize) -> Option<[u8; 768]> {
 }
 
 fn diag(diags: &mut Vec<Diag>, level: Level, msg: impl Into<String>) {
-    diags.push(Diag { level, msg: msg.into() });
+    diags.push(Diag {
+        level,
+        msg: msg.into(),
+    });
 }
 
 fn anim_media(
@@ -442,17 +593,37 @@ fn shp_media(shape: cnc_shp::Shape, palette: Option<[u8; 768]>, meta: &mut Vec<S
     meta.push(format!("frames: {}", shape.frames.len()));
     meta.push(format!(
         "palette: {}",
-        if palette.is_some() { "found in graph" } else { "grayscale (no palette found)" }
+        if palette.is_some() {
+            "found in graph"
+        } else {
+            "grayscale (no palette found)"
+        }
     ));
     let frames: Vec<Vec<u8>> = shape.frames.iter().map(|f| f.indices.clone()).collect();
-    anim_media(shape.width as u32, shape.height as u32, 10.0, frames, Vec::new(), palette, None)
+    anim_media(
+        shape.width as u32,
+        shape.height as u32,
+        10.0,
+        frames,
+        Vec::new(),
+        palette,
+        None,
+    )
 }
 
 fn wsa_media(a: cnc_vqa::Animation, meta: &mut Vec<String>) -> Media {
     meta.push(format!("size: {}x{}", a.width, a.height));
     meta.push(format!("frames: {}", a.frames.len()));
     meta.push(format!("fps: {:.2} (WSA)", a.fps));
-    anim_media(a.width, a.height, a.fps.max(1.0), a.frames, a.frame_palettes, a.palette, None)
+    anim_media(
+        a.width,
+        a.height,
+        a.fps.max(1.0),
+        a.frames,
+        a.frame_palettes,
+        a.palette,
+        None,
+    )
 }
 
 fn vqa_media(
@@ -481,7 +652,11 @@ fn vqa_media(
                 "vqa audio: {} Hz {} ch, player {}",
                 t.sample_rate,
                 t.channels,
-                if t.player.is_some() { "started" } else { "unavailable" }
+                if t.player.is_some() {
+                    "started"
+                } else {
+                    "unavailable"
+                }
             ),
         );
         meta.push(format!(
@@ -496,12 +671,25 @@ fn vqa_media(
     } else {
         meta.push("audio: none".into());
     }
-    anim_media(a.width, a.height, a.fps.max(1.0), a.frames, a.frame_palettes, a.palette, audio_track)
+    anim_media(
+        a.width,
+        a.height,
+        a.fps.max(1.0),
+        a.frames,
+        a.frame_palettes,
+        a.palette,
+        audio_track,
+    )
 }
 
-fn audio_media(audio: cnc_aud::Audio, autoplay: bool, meta: &mut Vec<String>, diags: &mut Vec<Diag>) -> Media {
-    let dur = audio.samples.len() as f64
-        / (audio.sample_rate as f64 * audio.channels.max(1) as f64);
+fn audio_media(
+    audio: cnc_aud::Audio,
+    autoplay: bool,
+    meta: &mut Vec<String>,
+    diags: &mut Vec<Diag>,
+) -> Media {
+    let dur =
+        audio.samples.len() as f64 / (audio.sample_rate as f64 * audio.channels.max(1) as f64);
     meta.push(format!("rate: {} Hz", audio.sample_rate));
     meta.push(format!("channels: {}", audio.channels));
     meta.push(format!("samples: {}", audio.samples.len()));
@@ -520,7 +708,11 @@ fn audio_media(audio: cnc_aud::Audio, autoplay: bool, meta: &mut Vec<String>, di
     );
     meta.push(format!(
         "audio playback: {}",
-        if available { "ready (p play/pause)" } else { "no player found (waveform only)" }
+        if available {
+            "ready (p play/pause)"
+        } else {
+            "no player found (waveform only)"
+        }
     ));
     Media::Audio(track)
 }
@@ -559,12 +751,22 @@ fn looks_like_plain_mix(bytes: &[u8]) -> bool {
         .is_some_and(|end| end <= bytes.len() && bytes.len() - end - digest == total)
 }
 
-fn archive_media(bytes: &[u8], meta: &mut Vec<String>, diags: &mut Vec<Diag>) -> Result<Media, String> {
+fn archive_media(
+    bytes: &[u8],
+    meta: &mut Vec<String>,
+    diags: &mut Vec<Diag>,
+) -> Result<Media, String> {
     match cnc_mix::MixArchive::from_data(bytes.to_vec()) {
         Ok(a) => {
             meta.push(format!("archive entries: {}", a.entries().len()));
-            diag(diags, Level::Debug, format!("MIX parsed: {} entries", a.entries().len()));
-            Ok(Media::Archive { entries: a.entries().len() })
+            diag(
+                diags,
+                Level::Debug,
+                format!("MIX parsed: {} entries", a.entries().len()),
+            );
+            Ok(Media::Archive {
+                entries: a.entries().len(),
+            })
         }
         Err(e) => Err(format!("MIX: {e:?}")),
     }
@@ -633,131 +835,18 @@ fn decode_text(bytes: &[u8]) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// C&C / Red Alert FNT v3 (4bpp proportional bitmap font)
+// C&C / Red Alert FNT v3 (4bpp proportional bitmap font) — decoded by cnc-fnt.
 // ---------------------------------------------------------------------------
 
-struct FntGlyph {
-    width: usize,
-    height: usize,
-    y_offset: usize,
-    pixels: Vec<u8>, // nibbles, low nibble first per byte
-}
-
-fn decode_fnt(bytes: &[u8]) -> Option<(u8, u8, Vec<FntGlyph>)> {
-    if bytes.len() < 20 {
-        return None;
-    }
-    let word = |off: usize| u16::from_le_bytes([bytes[off], bytes[off + 1]]) as usize;
-    // v3: CompMethod 0, NumBlks 5; InfoBlock placed right after the 14-byte header.
-    if bytes[2] != 0x00 || bytes[3] != 0x05 {
-        return None;
-    }
-    let info = word(4);
-    if info + 6 > bytes.len() || bytes[info] != 0x12 || bytes[info + 1] != 0x10 || bytes[info + 2] != 0x00 {
-        return None;
-    }
-    let nr = bytes[info + 3] as usize;
-    let height = bytes[info + 4];
-    let max_width = bytes[info + 5];
-    let count = nr + 1;
-    let offset_blk = word(6);
-    let width_blk = word(8);
-    let data_blk = word(10);
-    let height_blk = word(12);
-    if offset_blk + count * 2 > bytes.len()
-        || width_blk + count > bytes.len()
-        || height_blk + count * 2 > bytes.len()
-    {
-        return None;
-    }
-    let mut glyphs = Vec::with_capacity(count);
-    for i in 0..count {
-        let off = u16::from_le_bytes([
-            bytes[offset_blk + i * 2],
-            bytes[offset_blk + i * 2 + 1],
-        ]) as usize;
-        let width = bytes[width_blk + i] as usize;
-        let hword = u16::from_le_bytes([
-            bytes[height_blk + i * 2],
-            bytes[height_blk + i * 2 + 1],
-        ]);
-        let gh = (hword >> 8) as usize;
-        let gy = (hword & 0xFF) as usize;
-        if width == 0 || gh == 0 || off == 0 {
-            glyphs.push(FntGlyph { width, height: 0, y_offset: gy, pixels: Vec::new() });
-            continue;
-        }
-        let stride = (width + 1) / 2;
-        let need = stride.checked_mul(gh)?;
-        if off < data_blk || off + need > bytes.len() {
-            return None;
-        }
-        let mut pixels = Vec::with_capacity(width * gh);
-        for row in 0..gh {
-            let base = off + row * stride;
-            for col in 0..width {
-                let b = bytes[base + col / 2];
-                pixels.push(if col % 2 == 0 { b & 0x0F } else { b >> 4 });
-            }
-        }
-        glyphs.push(FntGlyph { width, height: gh, y_offset: gy, pixels });
-    }
-    Some((height, max_width, glyphs))
-}
-
-fn fnt_preview_image(height: u8, max_width: u8, glyphs: &[FntGlyph]) -> Image {
-    const COLS: usize = 16;
-    let cell_w = (max_width as usize).max(1);
-    let cell_h = (height as usize).max(1);
-    let scale = if cell_h <= 6 { 4 } else { 2 };
-    let rows = (glyphs.len() + COLS - 1) / COLS;
-    let img_w = (COLS * cell_w + COLS + 1) * scale;
-    let img_h = (rows * cell_h + rows + 1) * scale;
-    let mut rgba = vec![255u8; img_w * img_h * 4];
-    for i in 0..(img_w * img_h) {
-        rgba[i * 4] = 28;
-        rgba[i * 4 + 1] = 28;
-        rgba[i * 4 + 2] = 36;
-    }
-    for (gi, g) in glyphs.iter().enumerate() {
-        let gx = (gi % COLS) * (cell_w + 1) + 1;
-        let gy = (gi / COLS) * (cell_h + 1) + 1;
-        if g.height == 0 {
-            continue;
-        }
-        for row in 0..g.height {
-            for col in 0..g.width {
-                let v = g.pixels[row * g.width + col];
-                let target_y = gy + g.y_offset + row;
-                if target_y >= gy + cell_h {
-                    continue;
-                }
-                let c = if v == 0 { (60, 60, 72) } else { (220, 220, 180) };
-                for sy in 0..scale {
-                    for sx in 0..scale {
-                        let px = (gx + col) * scale + sx;
-                        let py = target_y * scale + sy;
-                        if px < img_w && py < img_h {
-                            let o = (py * img_w + px) * 4;
-                            rgba[o] = c.0;
-                            rgba[o + 1] = c.1;
-                            rgba[o + 2] = c.2;
-                            rgba[o + 3] = 255;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Image::from_rgba(img_w as u32, img_h as u32, rgba).ok().unwrap_or_else(|| Image::new(1, 1))
-}
-
 fn fnt_media(bytes: &[u8], meta: &mut Vec<String>) -> Option<Media> {
-    let (height, max_width, glyphs) = decode_fnt(bytes)?;
-    meta.push(format!("font: {} glyphs", glyphs.len()));
-    meta.push(format!("font height: {height}, max width: {max_width}"));
+    let font = cnc_fnt::decode_fnt(bytes).ok()?;
+    meta.push(format!("font: {} glyphs", font.glyphs.len()));
+    meta.push(format!(
+        "font height: {}, max width: {}",
+        font.height, font.max_width
+    ));
     meta.push("decoded as: FNT font atlas".into());
-    Some(Media::Image(fnt_preview_image(height, max_width, &glyphs)))
+    Some(Media::Image(cnc_fnt::preview_image(&font)))
 }
 
 fn tileset_media(
@@ -912,7 +1001,11 @@ fn decode(
     let node = &graph.nodes[idx];
     let bytes = load_bytes(graph, idx)?;
     meta.push(format!("bytes: {}", bytes.len()));
-    diag(diags, Level::Debug, format!("bytes: {}, first: {}", bytes.len(), hex_head(&bytes, 16)));
+    diag(
+        diags,
+        Level::Debug,
+        format!("bytes: {}, first: {}", bytes.len(), hex_head(&bytes, 16)),
+    );
     // Untyped nodes get one canonical sniff for the initial dispatch;
     // typed nodes keep their graph kind. The try-each-decoder fallback
     // below still runs on any primary failure.
@@ -931,7 +1024,10 @@ fn decode(
         diag(
             diags,
             Level::Debug,
-            format!("sniffed kind {effective_kind:?} (node kind {:?})", node.kind),
+            format!(
+                "sniffed kind {effective_kind:?} (node kind {:?})",
+                node.kind
+            ),
         );
     }
     let primary = match effective_kind {
@@ -1050,29 +1146,6 @@ fn hex_head(bytes: &[u8], n: usize) -> String {
     out
 }
 
-fn spawn_wav(wav: &Path) -> Option<Child> {
-    let arg = wav.to_string_lossy().to_string();
-    let attempts: [(&str, Vec<String>); 4] = [
-        ("pw-play", vec![arg.clone()]),
-        ("paplay", vec![arg.clone()]),
-        ("ffplay", vec!["-nodisp".into(), "-autoexit".into(), "-loglevel".into(), "quiet".into(), arg.clone()]),
-        ("aplay", vec![arg.clone()]),
-    ];
-    for (cmd, args) in attempts {
-        let Ok(child) = Command::new(cmd)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            continue;
-        };
-        return Some(child);
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1082,10 +1155,70 @@ mod tests {
     fn detail_heads_parse() {
         let a = "offset=1 size=2";
         assert_eq!(a.split_once(" offset="), None);
-        let h = "/tmp/a.mix:123 offset=4 size=5".split_once(" offset=").unwrap().0;
+        let h = "/tmp/a.mix:123 offset=4 size=5"
+            .split_once(" offset=")
+            .unwrap()
+            .0;
         assert_eq!(h, "/tmp/a.mix:123");
         let (_, id) = h.rsplit_once(':').unwrap();
         assert_eq!(id, "123");
+    }
+
+    #[test]
+    fn loose_colon_path_palette_resolves() {
+        let dir =
+            std::env::temp_dir().join(format!("cncdepview-loose-colon-{}", std::process::id()));
+        let sub = dir.join("a:b");
+        std::fs::create_dir_all(&sub).unwrap();
+        let pal_path = sub.join("pal:1.pal");
+        let pal: Vec<u8> = (0..768u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&pal_path, &pal).unwrap();
+        let mut g = Graph::default();
+        let node = g.add_node(
+            "pal:1.pal",
+            NodeKind::Palette,
+            format!("loose:{} size={}", pal_path.display(), pal.len()),
+        );
+        let bytes = load_bytes(&g, node.0 as usize).unwrap();
+        assert_eq!(bytes, pal);
+        let p = Preview::load(&g, node.0 as usize);
+        assert!(matches!(p.media, Media::Palette(_)), "got {:?}", p.title);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_bang_hex_detail_loads() {
+        let dir = std::env::temp_dir().join(format!("cncdepview-banghex-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mix_path = dir.join("T.MIX");
+        cnc_mix::create(&mix_path, &[("A.TXT".to_string(), b"abc".to_vec())]).unwrap();
+        let id = cnc_mix::crc_name("A.TXT");
+        let mut g = Graph::default();
+        let node = g.add_node(
+            "A.TXT",
+            NodeKind::Entry,
+            format!("{}!{:08X}", mix_path.display(), id),
+        );
+        assert_eq!(load_bytes(&g, node.0 as usize).unwrap(), b"abc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_colon_path_with_offset_loads() {
+        let dir = std::env::temp_dir().join(format!("cncdepview-colonmix-{}", std::process::id()));
+        let sub = dir.join("a:b");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mix_path = sub.join("T.MIX");
+        cnc_mix::create(&mix_path, &[("A.TXT".to_string(), b"xyz".to_vec())]).unwrap();
+        let id = cnc_mix::crc_name("A.TXT");
+        let mut g = Graph::default();
+        let node = g.add_node(
+            "A.TXT",
+            NodeKind::Entry,
+            format!("{}:{} offset=0 size=3", mix_path.display(), id),
+        );
+        assert_eq!(load_bytes(&g, node.0 as usize).unwrap(), b"xyz");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1116,7 +1249,7 @@ mod tests {
         let mut g = Graph::default();
         let root = g.add_node("T.MIX", NodeKind::Archive, mix_path.display().to_string());
         let node = g.add_node(
-            &format!("{id:08X}"),
+            format!("{id:08X}"),
             NodeKind::Shape,
             format!("{}:{} offset=0 size=18", mix_path.display(), id),
         );

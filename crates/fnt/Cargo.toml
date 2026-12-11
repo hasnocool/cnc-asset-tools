@@ -1,0 +1,10 @@
+[package]
+name = "cnc-fnt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Westwood FNT v3 proportional bitmap font decoder"
+
+[dependencies]
+cnc-imaging = { path = "../imaging" }

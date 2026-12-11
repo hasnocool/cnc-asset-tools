@@ -17,6 +17,8 @@ cnc-aud = { path = "../aud" }
 cnc-shp = { path = "../shp" }
 cnc-mix = { path = "../mix" }
 cnc-imaging = { path = "../imaging" }
+cnc-audio-backend = { path = "../audio-backend" }
 cnc-deps = { path = "../deps" }
+cnc-fnt = { path = "../fnt" }
 winit = "0.30"
 softbuffer = "0.4"

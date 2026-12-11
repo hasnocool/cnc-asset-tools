@@ -1,0 +1,16 @@
+[package]
+name = "cnc-batch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Shared recursive batch conversion core for cncassets batch and cncconvert"
+
+[dependencies]
+cnc-aud = { path = "../aud" }
+cnc-deps = { path = "../deps" }
+cnc-imaging = { path = "../imaging" }
+cnc-mix = { path = "../mix" }
+cnc-shp = { path = "../shp" }
+cnc-tileset = { path = "../tileset" }
+cnc-vqa = { path = "../vqa" }

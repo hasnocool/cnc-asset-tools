@@ -1,16 +1,17 @@
 //! cncviewer — winit asset viewer for C&C assets: MIX browser, SHP frames,
-//! VQA/WSA playback, image preview, AUD waveform, PAL swatch grid.
+//! VQA/WSA playback, image preview, AUD waveform with playback, PAL swatch
+//! grid, FNT font atlas, tileset icon atlas.
 //!
 //! Usage: `cncviewer [path] [--palette <file.pal>] [--scale <1|2>]`
 //! `path` may be a MIX archive, SHP, VQA, WSA, PCX/TGA/BMP image, AUD, PAL,
-//! or a directory (scanned for known assets). Files can also be dropped onto
-//! the window at runtime.
+//! FNT, tileset, or a directory (scanned for known assets). Files can also
+//! be dropped onto the window at runtime.
 
 mod content;
-mod font;
 mod render;
 
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 use softbuffer::{Context, Surface};
@@ -18,11 +19,18 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey, PhysicalKey, KeyCode};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use content::{AssetKind, Content, ListEntry};
-use render::{draw_list, draw_preview, draw_status, normalize_font_scale, Canvas, Layout};
+use render::{
+    draw_list, draw_preview_paint, draw_status, normalize_font_scale, screen_to_shape_pixel,
+    Canvas, Layout, PaintOverlay,
+};
+
+use cnc_audio_backend::{
+    select_backend, spawn_wav, try_rodio, write_temp_wav_with_prefix, AudioBackend, RodioPlayer,
+};
 
 const SHAPE_FPS: f64 = 10.0;
 
@@ -33,6 +41,57 @@ struct AppState {
     layout: Layout,
     /// Reborrowed each frame; owned here so resize re-creates it.
     size: (u32, u32),
+}
+
+/// AUD playback position state (no backend handling; `Viewer` owns the
+/// rodio player, with temp-WAV child process as fallback). `offset` is
+/// the position already elapsed before the current run started;
+/// `started_at` is when it started.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioPlayback {
+    pub playing: bool,
+    pub offset: Duration,
+    pub started_at: Option<Instant>,
+}
+
+impl AudioPlayback {
+    pub fn new() -> AudioPlayback {
+        AudioPlayback {
+            playing: false,
+            offset: Duration::ZERO,
+            started_at: None,
+        }
+    }
+
+    pub fn duration(sample_count: usize, sample_rate: u32, channels: u8) -> Duration {
+        let hz = sample_rate as f64 * channels.max(1) as f64;
+        if hz <= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(sample_count as f64 / hz)
+        }
+    }
+
+    /// Current position clamped to `duration`.
+    pub fn position(&self, now: Instant, duration: Duration) -> Duration {
+        let elapsed = self
+            .started_at
+            .map(|t| now.saturating_duration_since(t))
+            .unwrap_or(Duration::ZERO);
+        (self.offset + elapsed).min(duration)
+    }
+
+    pub fn reset(&mut self) {
+        self.playing = false;
+        self.offset = Duration::ZERO;
+        self.started_at = None;
+    }
+}
+
+impl Default for AudioPlayback {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Everything the UI shows, independent of the window system. Also the unit
@@ -58,6 +117,45 @@ pub struct Viewer {
     pub font_scale: u32,
     /// Monotonic counter making PNG save names unique within one millisecond.
     save_counter: u64,
+    /// Last successfully opened path (in-memory only; `r` reopens it).
+    pub recent_path: Option<PathBuf>,
+    /// AUD playback position state.
+    pub audio_playback: AudioPlayback,
+    /// Live in-process rodio player while AUD playback runs (primary).
+    audio_rodio: Option<RodioPlayer>,
+    /// Backend that most recently started AUD playback.
+    audio_backend: AudioBackend,
+    /// Temp-WAV player child process while AUD playback runs (fallback).
+    audio_child: Option<Child>,
+    /// Temp WAV written for the player child.
+    audio_wav: Option<PathBuf>,
+    /// Exit status of the last reaped/killed player child.
+    audio_child_status: Option<std::process::ExitStatus>,
+    /// Attempt a real audio backend on AUD play (false in tests/audits).
+    pub audio_spawn: bool,
+    /// Last play attempt found no usable audio player.
+    audio_player_missing: bool,
+    /// Paint mode (`p` on Shape content): clicks/drag paint palette
+    /// indices, `s` saves SHP instead of PNG.
+    pub paint_mode: bool,
+    /// Current paint palette index; 0 = transparent/erase.
+    pub paint_index: u8,
+    /// Paint cursor in source-pixel coordinates (keyboard fallback).
+    pub paint_cursor: (i64, i64),
+    /// True while the left mouse button is held down painting.
+    pub paint_down: bool,
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.kill_audio_child();
+        if let Some(r) = self.audio_rodio.take() {
+            r.stop();
+        }
+        if let Some(wav) = &self.audio_wav {
+            let _ = std::fs::remove_file(wav);
+        }
+    }
 }
 
 impl Viewer {
@@ -77,6 +175,19 @@ impl Viewer {
             searching: false,
             font_scale: 1,
             save_counter: 0,
+            recent_path: None,
+            audio_playback: AudioPlayback::new(),
+            audio_rodio: None,
+            audio_backend: AudioBackend::None,
+            audio_child: None,
+            audio_wav: None,
+            audio_child_status: None,
+            audio_spawn: true,
+            audio_player_missing: false,
+            paint_mode: false,
+            paint_index: 1,
+            paint_cursor: (0, 0),
+            paint_down: false,
         }
     }
 
@@ -86,6 +197,9 @@ impl Viewer {
         self.next_tick = None;
         self.searching = false;
         self.search_query.clear();
+        self.paint_mode = false;
+        self.paint_down = false;
+        self.paint_cursor = (0, 0);
         if path.is_dir() {
             match content::scan_directory(path) {
                 Ok(entries) => {
@@ -93,8 +207,10 @@ impl Viewer {
                     self.entries = entries;
                     self.selected = 0;
                     self.list_offset = 0;
+                    self.stop_audio();
                     self.content = None;
                     self.open_path = Some(path.to_path_buf());
+                    self.recent_path = Some(path.to_path_buf());
                     self.hint_names.clear();
                     self.status = format_open_status(path, n, false);
                 }
@@ -117,13 +233,18 @@ impl Viewer {
             match cnc_mix::MixArchive::open(path) {
                 Ok(archive) => {
                     let names: Vec<String> = common_names();
-                    let rows = content::mix_entries(&archive, &names.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+                    let rows = content::mix_entries(
+                        &archive,
+                        &names.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                    );
                     let n = rows.len();
                     self.entries = rows;
                     self.selected = 0;
                     self.list_offset = 0;
+                    self.stop_audio();
                     self.content = None;
                     self.open_path = Some(path.to_path_buf());
+                    self.recent_path = Some(path.to_path_buf());
                     self.hint_names = names;
                     self.status = format_open_status(path, n, true);
                 }
@@ -139,19 +260,17 @@ impl Viewer {
                 if let Content::Animation { playing, .. } = &mut c {
                     *playing = true;
                 }
+                self.stop_audio();
                 self.entries.clear();
                 self.selected = 0;
                 self.list_offset = 0;
                 self.content = Some(c);
                 self.open_path = Some(path.to_path_buf());
+                self.recent_path = Some(path.to_path_buf());
                 self.hint_names.clear();
                 self.warning = warn;
                 self.start_playback();
-                self.status = self
-                    .content
-                    .as_ref()
-                    .map(|c| c.summary())
-                    .unwrap_or_default();
+                self.refresh_status();
             }
             Err(e) => {
                 self.status = format!("load failed: {e}");
@@ -187,14 +306,14 @@ impl Viewer {
                         if let Content::Animation { playing, .. } = &mut c {
                             *playing = true;
                         }
+                        self.stop_audio();
                         self.content = Some(c);
+                        self.paint_mode = false;
+                        self.paint_down = false;
+                        self.paint_cursor = (0, 0);
                         self.warning = warn;
                         self.start_playback();
-                        self.status = self
-                            .content
-                            .as_ref()
-                            .map(|c| c.summary())
-                            .unwrap_or_default();
+                        self.refresh_status();
                     }
                     Err(e) => {
                         self.status = format!("{}: {e}", entry.label);
@@ -205,6 +324,388 @@ impl Viewer {
                 self.status = format!("{}: {e}", entry.label);
             }
         }
+    }
+
+    /// Status line from the current content (AUD includes play position).
+    /// In paint mode on Shape content the paint status replaces the
+    /// summary so frame steps and index cycles keep it visible.
+    pub fn refresh_status(&mut self) {
+        if self.paint_mode {
+            if let Some(s) = self.paint_status() {
+                self.status = s;
+                return;
+            }
+        }
+        self.reap_audio_child();
+        let now = Instant::now();
+        self.status = match &self.content {
+            Some(Content::Audio { .. }) => self.audio_summary(now),
+            Some(c) => c.summary(),
+            None => String::new(),
+        };
+    }
+
+    /// Paint status for Shape content: mode, current index and its
+    /// RGB from the active palette, frame, and cursor. `None` when
+    /// the loaded content is not a Shape.
+    pub fn paint_status(&self) -> Option<String> {
+        let (shape, frame, palette, warn) = match &self.content {
+            Some(Content::Shape {
+                shape,
+                frame,
+                palette,
+                palette_warning,
+            }) => (shape, *frame, *palette, palette_warning.is_some()),
+            _ => return None,
+        };
+        let idx = self.paint_index as usize;
+        let (r, g, b) = (palette[idx * 3], palette[idx * 3 + 1], palette[idx * 3 + 2]);
+        let transparent = if self.paint_index == 0 {
+            " transparent"
+        } else {
+            ""
+        };
+        let gray = if warn { " grayscale palette" } else { "" };
+        Some(format!(
+            "PAINT idx {} rgb({r},{g},{b}){transparent} frame {}/{} cur({},{}){gray} - [/] idx, click/drag/arrows paint, s save SHP, p off",
+            self.paint_index,
+            frame + 1,
+            shape.frame_count(),
+            self.paint_cursor.0,
+            self.paint_cursor.1,
+        ))
+    }
+
+    /// Overlay for `draw_preview_paint` while paint mode is on.
+    pub fn paint_overlay(&self) -> Option<PaintOverlay> {
+        if self.paint_mode && matches!(self.content, Some(Content::Shape { .. })) {
+            Some(PaintOverlay {
+                index: self.paint_index,
+                cursor: self.paint_cursor,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Toggle paint mode (`p`). Only Shape content can be painted;
+    /// entering paint mode stops playback so frames stay put.
+    pub fn toggle_paint_mode(&mut self) {
+        if self.paint_mode {
+            self.paint_mode = false;
+            self.paint_down = false;
+            self.refresh_status();
+            return;
+        }
+        match &self.content {
+            Some(Content::Shape { shape, .. }) => {
+                self.paint_mode = true;
+                self.next_tick = None;
+                let (w, h) = (shape.width as i64, shape.height as i64);
+                self.paint_cursor.0 = self.paint_cursor.0.clamp(0, (w - 1).max(0));
+                self.paint_cursor.1 = self.paint_cursor.1.clamp(0, (h - 1).max(0));
+                self.refresh_status();
+            }
+            _ => {
+                self.status = "paint: SHP only (p)".to_string();
+            }
+        }
+    }
+
+    /// Cycle the paint index with wraparound over 0..=255 (`[`/`]`).
+    /// No-op outside paint mode.
+    pub fn cycle_paint_index(&mut self, delta: i32) {
+        if !self.paint_mode {
+            return;
+        }
+        self.paint_index = self.paint_index.wrapping_add(delta as u8);
+        self.refresh_status();
+    }
+
+    /// Set the current frame pixel at source coordinates (`x`, `y`)
+    /// to the paint index and move the paint cursor there. Bounds-safe:
+    /// outside the frame (or outside paint mode) nothing changes.
+    /// Returns true when a pixel was painted.
+    pub fn paint_at_pixel(&mut self, x: i64, y: i64) -> bool {
+        if !self.paint_mode {
+            return false;
+        }
+        let idx = self.paint_index;
+        let painted = match &mut self.content {
+            Some(Content::Shape { shape, frame, .. }) => {
+                let (w, h) = (shape.width as i64, shape.height as i64);
+                if x < 0 || y < 0 || x >= w || y >= h {
+                    return false;
+                }
+                match shape.frames.get_mut(*frame) {
+                    Some(f) => {
+                        let pos = (y * w + x) as usize;
+                        match f.indices.get_mut(pos) {
+                            Some(slot) => {
+                                *slot = idx;
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        };
+        if painted {
+            self.paint_cursor = (x, y);
+            self.refresh_status();
+        }
+        painted
+    }
+
+    /// Move the paint cursor by (`dx`, `dy`), clamped to the frame,
+    /// and paint the pixel landed on (keyboard-only painting).
+    pub fn move_paint_cursor(&mut self, dx: i64, dy: i64) {
+        if !self.paint_mode {
+            return;
+        }
+        let (w, h) = match &self.content {
+            Some(Content::Shape { shape, .. }) => (shape.width as i64, shape.height as i64),
+            _ => return,
+        };
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let x = (self.paint_cursor.0 + dx).clamp(0, w - 1);
+        let y = (self.paint_cursor.1 + dy).clamp(0, h - 1);
+        self.paint_at_pixel(x, y);
+    }
+
+    /// Paint at a window point, mapping through the same preview
+    /// transform `draw_preview_paint` uses (zoom fit, centering, and
+    /// frame-strip reservation). Bounds-safe via
+    /// `screen_to_shape_pixel`.
+    pub fn paint_at_screen(&mut self, layout: &Layout, x: f64, y: f64) -> bool {
+        if !self.paint_mode {
+            return false;
+        }
+        let (w, h, count) = match &self.content {
+            Some(Content::Shape { shape, .. }) => {
+                (shape.width as i64, shape.height as i64, shape.frame_count())
+            }
+            _ => return false,
+        };
+        match screen_to_shape_pixel(layout, w, h, count, x, y) {
+            Some((px, py)) => self.paint_at_pixel(px, py),
+            None => false,
+        }
+    }
+
+    pub fn audio_duration(&self) -> Duration {
+        match &self.content {
+            Some(Content::Audio { audio, .. }) => {
+                AudioPlayback::duration(audio.samples.len(), audio.sample_rate, audio.channels)
+            }
+            _ => Duration::ZERO,
+        }
+    }
+
+    pub fn audio_position(&self, now: Instant) -> Duration {
+        self.audio_playback.position(now, self.audio_duration())
+    }
+
+    /// Playback fraction 0..=1 for the waveform playhead, AUD only.
+    pub fn audio_playhead(&self, now: Instant) -> Option<f64> {
+        if !matches!(self.content, Some(Content::Audio { .. })) {
+            return None;
+        }
+        let dur = self.audio_duration();
+        if dur.is_zero() {
+            return Some(0.0);
+        }
+        Some((self.audio_position(now).as_secs_f64() / dur.as_secs_f64()).clamp(0.0, 1.0))
+    }
+
+    pub fn audio_summary(&self, now: Instant) -> String {
+        match &self.content {
+            Some(Content::Audio { audio, .. }) => {
+                let state = if self.audio_player_missing {
+                    "no player"
+                } else if self.audio_playback.playing {
+                    "playing"
+                } else {
+                    "paused"
+                };
+                format!(
+                    "AUD: {} Hz, {} ch, {:.2}/{:.2} s ({})",
+                    audio.sample_rate,
+                    audio.channels,
+                    self.audio_position(now).as_secs_f64(),
+                    self.audio_duration().as_secs_f64(),
+                    state
+                )
+            }
+            Some(c) => c.summary(),
+            None => String::new(),
+        }
+    }
+
+    fn kill_audio_child(&mut self) {
+        if let Some(mut child) = self.audio_child.take() {
+            let _ = child.kill();
+            if let Ok(status) = child.wait() {
+                self.audio_child_status = Some(status);
+            }
+        }
+    }
+
+    /// Reap the player child if it has finished: store its exit status
+    /// and clear the handle so no zombie lingers. Returns true when a
+    /// finished child was reaped this call.
+    fn reap_audio_child(&mut self) -> bool {
+        let Some(mut child) = self.audio_child.take() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                self.audio_child_status = Some(status);
+                true
+            }
+            Ok(None) => {
+                self.audio_child = Some(child);
+                false
+            }
+            Err(_) => {
+                self.audio_child = Some(child);
+                false
+            }
+        }
+    }
+
+    /// Replace the tracked temp WAV, removing the previous file first
+    /// (mirrors depgui preview). Same-path assignment is a no-op.
+    fn set_audio_wav(&mut self, wav: PathBuf) {
+        if let Some(old) = &self.audio_wav {
+            if *old != wav {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        self.audio_wav = Some(wav);
+    }
+
+    fn pause_rodio(&mut self) {
+        if let Some(r) = &self.audio_rodio {
+            r.pause();
+        }
+    }
+
+    fn drop_rodio(&mut self) {
+        if let Some(r) = self.audio_rodio.take() {
+            r.stop();
+        }
+    }
+
+    /// Stop AUD playback, reap the player child, drop the rodio player,
+    /// remove the temp WAV, and reset the position. Called on track
+    /// change, close, and quit.
+    pub fn stop_audio(&mut self) {
+        self.kill_audio_child();
+        self.drop_rodio();
+        if let Some(wav) = self.audio_wav.take() {
+            let _ = std::fs::remove_file(wav);
+        }
+        self.audio_playback.reset();
+        self.audio_backend = AudioBackend::None;
+        self.audio_player_missing = false;
+    }
+
+    /// Toggle AUD play/pause at `now`: pause freezes the position;
+    /// play resumes from it via the rodio player (temp-WAV child fallback).
+    pub fn toggle_audio_play(&mut self, now: Instant) {
+        let (sample_rate, channels, samples) = match &self.content {
+            Some(Content::Audio { audio, .. }) => {
+                (audio.sample_rate, audio.channels, audio.samples.clone())
+            }
+            _ => return,
+        };
+        if self.audio_playback.playing {
+            self.audio_playback.offset = self.audio_position(now);
+            self.audio_playback.started_at = None;
+            self.audio_playback.playing = false;
+            self.pause_rodio();
+            self.kill_audio_child();
+            self.next_tick = None;
+        } else {
+            let dur = self.audio_duration();
+            if self.audio_playback.offset >= dur {
+                self.audio_playback.offset = Duration::ZERO;
+            }
+            if self.audio_spawn {
+                let start =
+                    (self.audio_playback.offset.as_secs_f64() * sample_rate as f64) as usize;
+                let start = start
+                    .saturating_mul(channels.max(1) as usize)
+                    .min(samples.len());
+                // Resume a still-loaded rodio player in place.
+                let resumed = match &self.audio_rodio {
+                    Some(r) if !r.is_empty() => {
+                        let _ = r.seek(self.audio_playback.offset);
+                        r.play();
+                        true
+                    }
+                    _ => false,
+                };
+                if resumed {
+                    self.audio_backend = AudioBackend::Rodio;
+                    self.audio_player_missing = false;
+                } else {
+                    self.audio_rodio = None;
+                    match try_rodio(&samples, sample_rate, channels, start) {
+                        Some(r) => {
+                            self.audio_rodio = Some(r);
+                            self.audio_backend = select_backend(true, false);
+                            self.audio_player_missing = false;
+                        }
+                        None => {
+                            // Fallback: temp WAV + child player process.
+                            let remaining = cnc_aud::Audio::new(
+                                sample_rate,
+                                channels,
+                                samples[start..].to_vec(),
+                            );
+                            let wav_bytes = cnc_aud::wav_bytes(&remaining);
+                            let wav = match write_temp_wav_with_prefix("cncviewer", &wav_bytes) {
+                                Ok(w) => w,
+                                Err(_) => {
+                                    self.audio_backend = AudioBackend::None;
+                                    self.audio_player_missing = true;
+                                    self.status = self.audio_summary(now);
+                                    return;
+                                }
+                            };
+                            match spawn_wav(&wav) {
+                                Some(child) => {
+                                    self.kill_audio_child();
+                                    self.audio_child_status = None;
+                                    self.audio_child = Some(child);
+                                    self.set_audio_wav(wav);
+                                    self.audio_backend = select_backend(false, true);
+                                    self.audio_player_missing = false;
+                                }
+                                None => {
+                                    let _ = std::fs::remove_file(&wav);
+                                    self.audio_backend = AudioBackend::None;
+                                    self.audio_player_missing = true;
+                                    self.status = self.audio_summary(now);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.audio_playback.started_at = Some(now);
+            self.audio_playback.playing = true;
+            self.next_tick = Some(now + Duration::from_millis(100));
+        }
+        self.status = self.audio_summary(now);
     }
 
     fn start_playback(&mut self) {
@@ -236,12 +737,17 @@ impl Viewer {
             }
             _ => {}
         }
-        if let Some(c) = &self.content {
-            self.status = c.summary();
-        }
+        self.refresh_status();
     }
 
     pub fn toggle_play(&mut self) {
+        if self.paint_mode {
+            return;
+        }
+        if matches!(self.content, Some(Content::Audio { .. })) {
+            self.toggle_audio_play(Instant::now());
+            return;
+        }
         match &mut self.content {
             Some(Content::Animation { playing, anim, .. }) => {
                 *playing = !*playing;
@@ -256,14 +762,13 @@ impl Viewer {
                 if self.next_tick.is_some() {
                     self.next_tick = None;
                 } else {
-                    self.next_tick = Some(Instant::now() + Duration::from_secs_f64(1.0 / SHAPE_FPS));
+                    self.next_tick =
+                        Some(Instant::now() + Duration::from_secs_f64(1.0 / SHAPE_FPS));
                 }
             }
             _ => {}
         }
-        if let Some(c) = &self.content {
-            self.status = c.summary();
-        }
+        self.refresh_status();
     }
 
     /// Called when the playback timer fires. Returns true if a new tick was
@@ -272,6 +777,27 @@ impl Viewer {
         let due = matches!(self.next_tick, Some(t) if now >= t);
         if !due {
             return false;
+        }
+        if matches!(self.content, Some(Content::Audio { .. })) {
+            self.reap_audio_child();
+            if !self.audio_playback.playing {
+                self.next_tick = None;
+                return false;
+            }
+            let dur = self.audio_duration();
+            if !dur.is_zero() && self.audio_position(now) >= dur {
+                self.audio_playback.offset = dur;
+                self.audio_playback.started_at = None;
+                self.audio_playback.playing = false;
+                self.pause_rodio();
+                self.kill_audio_child();
+                self.next_tick = None;
+                self.status = self.audio_summary(now);
+                return true;
+            }
+            self.status = self.audio_summary(now);
+            self.next_tick = Some(now + Duration::from_millis(100));
+            return true;
         }
         self.advance_frame(1);
         let fps = match &self.content {
@@ -421,7 +947,11 @@ impl Viewer {
             true
         } else if in_preview(layout, x, y) {
             *last_click = None;
-            self.toggle_play();
+            if self.paint_mode {
+                self.paint_at_screen(layout, x, y);
+            } else {
+                self.toggle_play();
+            }
             true
         } else {
             false
@@ -448,6 +978,10 @@ impl Viewer {
 
     /// Save the current preview as PNG to the cwd.
     pub fn save_png(&mut self) {
+        self.save_png_in(Path::new("."));
+    }
+
+    fn save_png_in(&mut self, dir: &Path) {
         let content = match &self.content {
             Some(c) => c,
             None => {
@@ -456,46 +990,176 @@ impl Viewer {
             }
         };
         let image: cnc_imaging::Image = match content {
-            Content::Image { image, .. } => {
+            Content::Image { image, .. }
+            | Content::Font { image, .. }
+            | Content::Tileset { image, .. } => {
                 cnc_imaging::Image::from_rgba(image.width, image.height, image.rgba.clone())
                     .expect("image rgba length is w*h*4 by construction")
             }
-            Content::Shape { shape, frame, palette, .. } => shape.render(*frame, palette),
-            Content::Animation { anim, frame, palette, .. } => {
-                let mut rgba = vec![0u8; (anim.width * anim.height * 4) as usize];
-                if let Some(f) = anim.frames.get(*frame) {
-                    for (i, &idx) in f.iter().enumerate().take(rgba.len() / 4) {
-                        let o = i * 4;
-                        rgba[o] = palette[idx as usize * 3];
-                        rgba[o + 1] = palette[idx as usize * 3 + 1];
-                        rgba[o + 2] = palette[idx as usize * 3 + 2];
-                        rgba[o + 3] = 255;
-                    }
+            Content::Shape {
+                shape,
+                frame,
+                palette,
+                ..
+            } => shape.render(*frame, palette),
+            Content::Animation { .. } => match self.frame_image(
+                content,
+                match content {
+                    Content::Animation { frame, .. } => *frame,
+                    _ => 0,
+                },
+            ) {
+                Some(img) => img,
+                None => {
+                    self.status = "save not supported for this type".to_string();
+                    return;
                 }
-                cnc_imaging::Image::from_rgba(anim.width, anim.height, rgba)
-                    .expect("rgba length matches w*h*4 by construction")
-            }
-            Content::Audio { .. } | Content::Palette { .. } => {
+            },
+            Content::Audio { .. } | Content::Palette { .. } | Content::Map { .. } => {
                 self.status = "save not supported for this type".to_string();
                 return;
             }
         };
-        let epoch_millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
+        let epoch_millis = epoch_millis_now();
         let counter = self.save_counter;
         self.save_counter += 1;
         let name = unique_save_name(epoch_millis, content_slot(content), counter);
-        match image.save(Path::new(&name)) {
+        match image.save(&dir.join(&name)) {
             Ok(()) => self.status = format!("saved {name}"),
             Err(e) => self.status = format!("save failed: {e}"),
         }
     }
 
+    /// Save the painted Shape as `.shp` to the cwd via
+    /// `cnc_shp::encode` (the `s` key in paint mode). Encode or write
+    /// errors set an error status and write no file.
+    pub fn save_shp(&mut self) {
+        self.save_shp_in(Path::new("."));
+    }
+
+    fn save_shp_in(&mut self, dir: &Path) {
+        let bytes = match &self.content {
+            Some(Content::Shape { shape, .. }) => match cnc_shp::encode(shape) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.status = format!("save SHP failed: {e}");
+                    return;
+                }
+            },
+            Some(_) => {
+                self.status = "save SHP not supported for this type".to_string();
+                return;
+            }
+            None => {
+                self.status = "nothing to save".to_string();
+                return;
+            }
+        };
+        let epoch_millis = epoch_millis_now();
+        let counter = self.save_counter;
+        self.save_counter += 1;
+        let name = unique_shp_name(epoch_millis, counter);
+        match std::fs::write(dir.join(&name), &bytes) {
+            Ok(()) => self.status = format!("saved {name}"),
+            Err(e) => self.status = format!("save failed: {e}"),
+        }
+    }
+
+    /// Render one frame of Shape/Animation content as an image.
+    fn frame_image(&self, content: &Content, frame: usize) -> Option<cnc_imaging::Image> {
+        match content {
+            Content::Shape { shape, palette, .. } => Some(shape.render(frame, palette)),
+            Content::Animation { anim, palette, .. } => {
+                let f = anim.frames.get(frame)?;
+                let frame_pal = anim
+                    .frame_palette(frame, Some(*palette))
+                    .unwrap_or(*palette);
+                let mut rgba = vec![0u8; (anim.width * anim.height * 4) as usize];
+                for (i, &idx) in f.iter().enumerate().take(rgba.len() / 4) {
+                    let o = i * 4;
+                    rgba[o] = frame_pal[idx as usize * 3];
+                    rgba[o + 1] = frame_pal[idx as usize * 3 + 1];
+                    rgba[o + 2] = frame_pal[idx as usize * 3 + 2];
+                    rgba[o + 3] = 255;
+                }
+                cnc_imaging::Image::from_rgba(anim.width, anim.height, rgba).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Save every frame as its own PNG (Shape/Animation); single-image
+    /// kinds save their one image. Returns the number of files written.
+    pub fn export_all_frames(&mut self) -> usize {
+        self.export_all_in(Path::new("."))
+    }
+
+    fn export_all_in(&mut self, dir: &Path) -> usize {
+        let (slot, count) = match &self.content {
+            None => {
+                self.status = "nothing to save".to_string();
+                return 0;
+            }
+            Some(Content::Shape { shape, .. }) => ("shp", shape.frame_count()),
+            Some(Content::Animation { anim, .. }) => ("anim", anim.frames.len()),
+            Some(Content::Audio { .. }) | Some(Content::Palette { .. }) => {
+                self.status = "export-all not supported for this type".to_string();
+                return 0;
+            }
+            Some(_) => {
+                self.save_png_in(dir);
+                return usize::from(self.status.starts_with("saved "));
+            }
+        };
+        let epoch_millis = epoch_millis_now();
+        let mut saved = 0usize;
+        let mut first_err: Option<String> = None;
+        for i in 0..count {
+            let image = match &self.content {
+                Some(c) => self.frame_image(c, i),
+                None => None,
+            };
+            let Some(image) = image else { continue };
+            let counter = self.save_counter;
+            self.save_counter += 1;
+            let name = unique_export_name(epoch_millis, slot, counter, i);
+            match image.save(&dir.join(&name)) {
+                Ok(()) => saved += 1,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e.to_string());
+                    }
+                }
+            }
+        }
+        self.status = if saved == count {
+            format!("saved {saved} frames")
+        } else if saved > 0 {
+            format!("saved {saved}/{count} frames")
+        } else {
+            format!(
+                "save failed: {}",
+                first_err.unwrap_or_else(|| "no frames".into())
+            )
+        };
+        saved
+    }
+
+    /// Reopen the last successfully opened path (`r`).
+    pub fn reopen_recent(&mut self) {
+        match self.recent_path.clone() {
+            Some(p) => self.open(&p),
+            None => self.status = "no recent file to reopen".to_string(),
+        }
+    }
+
     /// Close the open file (Esc): clear content and list.
     pub fn close(&mut self) {
+        self.stop_audio();
         self.content = None;
+        self.paint_mode = false;
+        self.paint_down = false;
+        self.paint_cursor = (0, 0);
         self.entries.clear();
         self.selected = 0;
         self.list_offset = 0;
@@ -504,7 +1168,10 @@ impl Viewer {
         self.next_tick = None;
         self.searching = false;
         self.search_query.clear();
-        self.status = "closed — drop a file or restart with a path".to_string();
+        self.status = match &self.recent_path {
+            Some(p) => format!("closed — last: {} (r reopen)", p.display()),
+            None => "closed — drop a file or restart with a path".to_string(),
+        };
     }
 
     fn status_line2(&self) -> String {
@@ -514,7 +1181,7 @@ impl Viewer {
             format!("  |  {} items", self.entries.len())
         };
         format!(
-            "q quit  Esc close  s save PNG  / search  F2 font scale  Up/Dn/click/wheel navigate  Enter/dbl-click preview  ,/. frame  Left/Right frame (no list)  Space/click-preview play{}",
+            "q quit  Esc close  s save PNG/SHP(paint)  p paint  a export-all  r reopen  / search  F2 font scale  Up/Dn/click/wheel navigate  Enter/dbl-click preview  ,/. frame  Left/Right frame (no list)  Space/click-preview play{}",
             counts
         )
     }
@@ -524,7 +1191,13 @@ impl Viewer {
 /// row `vi` occupies y in `[list_y + 2 + vi*layout.row_h, +layout.row_h)`. Returns `None`
 /// outside the list panel, above/below the visible rows, or past the last
 /// entry.
-fn list_row_at(layout: &Layout, offset: usize, x: f64, y: f64, entry_count: usize) -> Option<usize> {
+fn list_row_at(
+    layout: &Layout,
+    offset: usize,
+    x: f64,
+    y: f64,
+    entry_count: usize,
+) -> Option<usize> {
     if x < layout.list_x as f64 || x >= (layout.list_x + layout.list_w) as f64 {
         return None;
     }
@@ -582,6 +1255,9 @@ fn content_slot(content: &Content) -> &'static str {
         Content::Animation { .. } => "anim",
         Content::Audio { .. } => "aud",
         Content::Palette { .. } => "pal",
+        Content::Font { .. } => "fnt",
+        Content::Tileset { .. } => "tile",
+        Content::Map { .. } => "map",
     }
 }
 
@@ -625,7 +1301,11 @@ fn format_search_status(query: &str, matches: &[usize], selected: usize) -> Stri
     if matches.is_empty() {
         format!("no match for '{}'", query)
     } else {
-        let pos = matches.iter().position(|m| *m == selected).map(|p| p + 1).unwrap_or(0);
+        let pos = matches
+            .iter()
+            .position(|m| *m == selected)
+            .map(|p| p + 1)
+            .unwrap_or(0);
         format!("/{query}: {pos}/{} matches", matches.len())
     }
 }
@@ -637,9 +1317,17 @@ fn format_open_status(path: &Path, n: usize, is_mix: bool) -> String {
     if n == 0 {
         format!("no known assets in {}", path.display())
     } else if is_mix {
-        format!("MIX {}: {} entries — Up/Down select, Enter preview, q quit", path.display(), n)
+        format!(
+            "MIX {}: {} entries — Up/Down select, Enter preview, q quit",
+            path.display(),
+            n
+        )
     } else {
-        format!("{}: {} assets — Up/Down select, Enter preview, q quit", path.display(), n)
+        format!(
+            "{}: {} assets — Up/Down select, Enter preview, q quit",
+            path.display(),
+            n
+        )
     }
 }
 
@@ -647,6 +1335,24 @@ fn format_open_status(path: &Path, n: usize, is_mix: bool) -> String {
 /// counter, so saves within the same millisecond never collide.
 fn unique_save_name(epoch_millis: u128, slot: &str, counter: u64) -> String {
     format!("cncviewer_{epoch_millis}_{slot}_{counter}.png")
+}
+
+/// Unique painted-SHP save filename: same epoch-millis plus monotonic
+/// counter pattern as `unique_save_name`, with the `.shp` extension.
+fn unique_shp_name(epoch_millis: u128, counter: u64) -> String {
+    format!("cncviewer_{epoch_millis}_shp_{counter}.shp")
+}
+
+/// Export-all PNG name: like `unique_save_name` plus the frame index.
+fn unique_export_name(epoch_millis: u128, slot: &str, counter: u64, frame: usize) -> String {
+    format!("cncviewer_{epoch_millis}_{slot}_{counter}_f{frame:04}.png")
+}
+
+fn epoch_millis_now() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
 }
 
 /// Best-effort magic sniff for entries without a usable extension hint.
@@ -674,12 +1380,14 @@ fn sniff_kind(bytes: &[u8]) -> AssetKind {
 fn common_names() -> Vec<String> {
     let mut names = Vec::new();
     for base in [
-        "IDEONS", "SHP", "MOUSE", "HIRET", "LORET", "TRANS", "CHEKLIST", "CONFDLG",
-        "SOUND", "VISUDLG", "MAP", "BATTLE", "TEM", "SNO", "INT", "DES",
+        "IDEONS", "SHP", "MOUSE", "HIRET", "LORET", "TRANS", "CHEKLIST", "CONFDLG", "SOUND",
+        "VISUDLG", "MAP", "BATTLE", "TEM", "SNO", "INT", "DES",
     ] {
         names.push(format!("{base}.SHP"));
     }
-    for base in ["PAL", "TEMPAL", "SNOPAL", "INTPAL", "DESPAL", "UNITTEM", "UNITSNO"] {
+    for base in [
+        "PAL", "TEMPAL", "SNOPAL", "INTPAL", "DESPAL", "UNITTEM", "UNITSNO",
+    ] {
         names.push(format!("{base}.PAL"));
     }
     for base in ["INTRO", "TIBERIAN", "LOGO", "MOVIE"] {
@@ -692,7 +1400,6 @@ struct App {
     viewer: Viewer,
     window: Option<AppState>,
     initial_path: Option<PathBuf>,
-    ctx: Option<Context<Window>>,
     /// Last cursor position from `CursorMoved` (MouseInput carries none).
     cursor: (f64, f64),
     /// Previous list-row click for double-click detection.
@@ -725,7 +1432,7 @@ impl App {
     }
 
     fn redraw(&mut self) {
-        let (list_rows, mut status1, status2) = {
+        let (list_rows, status1, status2) = {
             let [l1, l2] = self.status_lines();
             let rows = self
                 .window
@@ -735,6 +1442,7 @@ impl App {
             self.viewer.clamp_list_offset(rows);
             (rows, l1, l2)
         };
+        let playhead = self.viewer.audio_playhead(Instant::now());
         let (entries, selected, offset, content) = (
             &self.viewer.entries,
             self.viewer.selected,
@@ -749,7 +1457,13 @@ impl App {
             s.clear(render::COLOR_BG);
             draw_status(s, &state.layout, [&status1, &status2]);
             draw_list(s, &state.layout, entries, selected, offset);
-            draw_preview(s, &state.layout, content);
+            draw_preview_paint(
+                s,
+                &state.layout,
+                content,
+                playhead,
+                self.viewer.paint_overlay(),
+            );
 
             // Push canvas to the framebuffer, scaling if buffer size differs.
             if let Ok(mut buf) = state.surface.buffer_mut() {
@@ -783,7 +1497,7 @@ impl ApplicationHandler for App {
         let window = match event_loop.create_window(attrs) {
             Ok(w) => w,
             Err(e) => {
-                eprintln!("window creation failed: {e}");
+                eprintln!("cncviewer: window creation failed: {e}");
                 event_loop.exit();
                 return;
             }
@@ -794,7 +1508,7 @@ impl ApplicationHandler for App {
         let ctx = match Context::new(arc.clone()) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("softbuffer context failed: {e}");
+                eprintln!("cncviewer: softbuffer context failed: {e}");
                 event_loop.exit();
                 return;
             }
@@ -802,7 +1516,7 @@ impl ApplicationHandler for App {
         let mut surface = match Surface::new(&ctx, arc.clone()) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("softbuffer surface failed: {e}");
+                eprintln!("cncviewer: softbuffer surface failed: {e}");
                 event_loop.exit();
                 return;
             }
@@ -811,7 +1525,7 @@ impl ApplicationHandler for App {
             std::num::NonZeroU32::new(size.0).expect("size clamped nonzero"),
             std::num::NonZeroU32::new(size.1).expect("size clamped nonzero"),
         ) {
-            eprintln!("surface resize failed: {e}");
+            eprintln!("cncviewer: surface resize failed: {e}");
             event_loop.exit();
             return;
         }
@@ -834,8 +1548,14 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Destroyed => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.viewer.stop_audio();
+                event_loop.exit()
+            }
+            WindowEvent::Destroyed => {
+                self.viewer.stop_audio();
+                event_loop.exit()
+            }
             WindowEvent::Resized(size) => {
                 let (w, h) = (size.width.max(320), size.height.max(200));
                 if let Some(state) = &mut self.window {
@@ -845,7 +1565,8 @@ impl ApplicationHandler for App {
                         std::num::NonZeroU32::new(h).expect("size clamped nonzero"),
                     );
                     state.canvas = Canvas::new(w as usize, h as usize);
-                    state.layout = Layout::new_with_scale(w as i64, h as i64, self.viewer.font_scale);
+                    state.layout =
+                        Layout::new_with_scale(w as i64, h as i64, self.viewer.font_scale);
                     state.canvas.scale = state.layout.scale;
                     state.window.request_redraw();
                 }
@@ -863,6 +1584,13 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
+                if self.viewer.paint_down {
+                    let (x, y) = self.cursor;
+                    if let Some(state) = &self.window {
+                        self.viewer.paint_at_screen(&state.layout, x, y);
+                    }
+                    self.redraw();
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -871,6 +1599,13 @@ impl ApplicationHandler for App {
             } => {
                 self.handle_click();
                 self.redraw();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.viewer.paint_down = false;
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 self.viewer.on_wheel(delta, &mut self.wheel_accum);
@@ -906,8 +1641,10 @@ impl App {
         let Some(state) = &self.window else {
             return;
         };
+        let paint_press = self.viewer.paint_mode && in_preview(&state.layout, x, y);
         self.viewer
             .click_at(&state.layout, x, y, Instant::now(), &mut self.last_click);
+        self.viewer.paint_down = paint_press;
     }
 
     fn handle_key(&mut self, event: winit::event::KeyEvent, event_loop: &ActiveEventLoop) {
@@ -938,9 +1675,25 @@ impl App {
         }
 
         match (phys, key) {
-            (PhysicalKey::Code(KeyCode::KeyQ), _) => event_loop.exit(),
+            (PhysicalKey::Code(KeyCode::KeyQ), _) => {
+                self.viewer.stop_audio();
+                event_loop.exit()
+            }
             (_, Key::Named(NamedKey::Escape)) => self.viewer.close(),
-            (PhysicalKey::Code(KeyCode::KeyS), _) => self.viewer.save_png(),
+            (PhysicalKey::Code(KeyCode::KeyS), _) => {
+                if self.viewer.paint_mode {
+                    self.viewer.save_shp();
+                } else {
+                    self.viewer.save_png();
+                }
+            }
+            (PhysicalKey::Code(KeyCode::KeyP), _) => self.viewer.toggle_paint_mode(),
+            (PhysicalKey::Code(KeyCode::BracketLeft), _) => self.viewer.cycle_paint_index(-1),
+            (PhysicalKey::Code(KeyCode::BracketRight), _) => self.viewer.cycle_paint_index(1),
+            (PhysicalKey::Code(KeyCode::KeyA), _) => {
+                self.viewer.export_all_frames();
+            }
+            (PhysicalKey::Code(KeyCode::KeyR), _) => self.viewer.reopen_recent(),
             (PhysicalKey::Code(KeyCode::Slash), _) => self.viewer.start_search(),
             (_, Key::Named(NamedKey::F2)) => {
                 self.viewer.toggle_font_scale();
@@ -962,14 +1715,35 @@ impl App {
             }
 
             // List navigation
+            // Paint cursor (arrows move + paint while paint mode is on)
+            (PhysicalKey::Code(KeyCode::ArrowUp), _) if self.viewer.paint_mode => {
+                self.viewer.move_paint_cursor(0, -1)
+            }
+            (PhysicalKey::Code(KeyCode::ArrowDown), _) if self.viewer.paint_mode => {
+                self.viewer.move_paint_cursor(0, 1)
+            }
+            (PhysicalKey::Code(KeyCode::ArrowLeft), _) if self.viewer.paint_mode => {
+                self.viewer.move_paint_cursor(-1, 0)
+            }
+            (PhysicalKey::Code(KeyCode::ArrowRight), _) if self.viewer.paint_mode => {
+                self.viewer.move_paint_cursor(1, 0)
+            }
             (PhysicalKey::Code(KeyCode::ArrowUp), _) => self.viewer.move_selection(-1),
             (PhysicalKey::Code(KeyCode::ArrowDown), _) => self.viewer.move_selection(1),
             (PhysicalKey::Code(KeyCode::PageUp), _) => {
-                let rows = self.window.as_ref().map(|s| s.layout.list_h_rows).unwrap_or(10) as i64;
+                let rows = self
+                    .window
+                    .as_ref()
+                    .map(|s| s.layout.list_h_rows)
+                    .unwrap_or(10) as i64;
                 self.viewer.move_selection(-rows);
             }
             (PhysicalKey::Code(KeyCode::PageDown), _) => {
-                let rows = self.window.as_ref().map(|s| s.layout.list_h_rows).unwrap_or(10) as i64;
+                let rows = self
+                    .window
+                    .as_ref()
+                    .map(|s| s.layout.list_h_rows)
+                    .unwrap_or(10) as i64;
                 self.viewer.move_selection(rows);
             }
             (PhysicalKey::Code(KeyCode::Home), _) => self.viewer.selection_home(),
@@ -1007,14 +1781,14 @@ fn main() {
                 match v.parse::<u32>() {
                     Ok(n) if n == 1 || n == 2 => font_scale = n,
                     _ => {
-                        eprintln!("invalid --scale value: {v} (expected 1 or 2)");
+                        eprintln!("cncviewer: invalid --scale value: {v} (expected 1 or 2)");
                         std::process::exit(2);
                     }
                 }
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: cncviewer [path] [--palette <file.pal>] [--scale <1|2>]\n  path: MIX | SHP | VQA | WSA | PCX | TGA | BMP | AUD | PAL | directory
+                    "usage: cncviewer [path] [--palette <file.pal>] [--scale <1|2>]\n  path: MIX | SHP | VQA | WSA | PCX | TGA | BMP | AUD | PAL | FNT | TILESET | MAP | directory
   --scale <1|2>: font scale (default 1; F2 toggles 1x/2x)"
                 );
                 return;
@@ -1023,27 +1797,27 @@ fn main() {
                 if path.is_none() {
                     path = Some(PathBuf::from(other));
                 } else {
-                    eprintln!("unexpected argument: {other}");
+                    eprintln!("cncviewer: unexpected argument {other}");
                     std::process::exit(2);
                 }
             }
         }
     }
 
-    let event_loop = EventLoop::new().expect("event loop creation requires a display (X11/Wayland)");
+    let event_loop =
+        EventLoop::new().expect("event loop creation requires a display (X11/Wayland)");
     let mut viewer = Viewer::new(override_pal);
     viewer.set_font_scale(font_scale);
     let mut app = App {
         viewer,
         window: None,
         initial_path: path,
-        ctx: None,
         cursor: (0.0, 0.0),
         last_click: None,
         wheel_accum: 0.0,
     };
     if let Err(e) = event_loop.run_app(&mut app) {
-        eprintln!("event loop error: {e}");
+        eprintln!("cncviewer: event loop error: {e}");
         std::process::exit(1);
     }
 }
@@ -1051,7 +1825,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("cncviewer-app-{}-{}", tag, std::process::id()));
@@ -1098,7 +1871,7 @@ mod tests {
         data.extend_from_slice(&0u16.to_le_bytes()); // y
         data.extend_from_slice(&w.to_le_bytes());
         data.extend_from_slice(&h.to_le_bytes());
-        data.extend_from_slice(&((w * h) as u16).to_le_bytes()); // delta size
+        data.extend_from_slice(&(w * h).to_le_bytes()); // delta size
         data.extend_from_slice(&0u16.to_le_bytes()); // flags
         for (i, off) in offsets.iter().enumerate() {
             data.extend_from_slice(&((*off as u32) | (0x80u32 << 24)).to_le_bytes());
@@ -1127,7 +1900,10 @@ mod tests {
                 assert_eq!(shape.frame_count(), 3);
                 assert_eq!(*frame, 0);
             }
-            other => panic!("expected shape, got {:?}", other.as_ref().map(|c| c.summary())),
+            other => panic!(
+                "expected shape, got {:?}",
+                other.as_ref().map(|c| c.summary())
+            ),
         }
         v.advance_frame(1);
         match &v.content {
@@ -1149,7 +1925,10 @@ mod tests {
             Some(Content::Shape { frame, .. }) => assert_eq!(*frame, 2),
             _ => panic!(),
         }
-        assert!(v.warning.is_some(), "grayscale warning expected without .pal");
+        assert!(
+            v.warning.is_some(),
+            "grayscale warning expected without .pal"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1185,7 +1964,10 @@ mod tests {
         v.preview_selected();
         match &v.content {
             Some(Content::Shape { shape, .. }) => assert_eq!(shape.frame_count(), 1),
-            other => panic!("expected shape, got {:?}", other.as_ref().map(|c| c.summary())),
+            other => panic!(
+                "expected shape, got {:?}",
+                other.as_ref().map(|c| c.summary())
+            ),
         }
         assert!(v.warning.is_none(), "sibling p.pal should be found");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1199,11 +1981,18 @@ mod tests {
         let mut v = Viewer::new(None);
         v.open(&mix);
         assert_eq!(v.entries.len(), 1);
-        assert!(v.entries[0].label.ends_with(".bin"), "unknown name stays hex: {}", v.entries[0].label);
+        assert!(
+            v.entries[0].label.ends_with(".bin"),
+            "unknown name stays hex: {}",
+            v.entries[0].label
+        );
         v.preview_selected();
         match &v.content {
             Some(Content::Palette { palette, .. }) => assert_eq!(palette[0], 5),
-            other => panic!("expected palette, got {:?}", other.as_ref().map(|c| c.summary())),
+            other => panic!(
+                "expected palette, got {:?}",
+                other.as_ref().map(|c| c.summary())
+            ),
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1261,7 +2050,12 @@ mod tests {
         let stamp = format!("cncviewer_test_{}.png", std::process::id());
         // save_png writes to cwd; emulate via direct render+save of current frame
         match &v.content {
-            Some(Content::Shape { shape, frame, palette, .. }) => {
+            Some(Content::Shape {
+                shape,
+                frame,
+                palette,
+                ..
+            }) => {
                 let img = shape.render(*frame, palette);
                 img.save(Path::new(&stamp)).unwrap();
             }
@@ -1280,7 +2074,6 @@ mod tests {
             viewer: v,
             window: None,
             initial_path: None,
-            ctx: None,
             cursor: (0.0, 0.0),
             last_click: None,
             wheel_accum: 0.0,
@@ -1313,7 +2106,10 @@ mod tests {
                 assert_eq!(audio.sample_rate, 8000);
                 assert_eq!(audio.samples.len(), 2);
             }
-            other => panic!("expected audio, got {:?}", other.as_ref().map(|c| c.summary())),
+            other => panic!(
+                "expected audio, got {:?}",
+                other.as_ref().map(|c| c.summary())
+            ),
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1358,7 +2154,11 @@ mod tests {
                 assert_eq!(anim.width * anim.height, 16);
                 assert!(anim.fps > 0.0);
             }
-            other => panic!("expected animation, got {:?} (status {})", other.as_ref().map(|c| c.summary()), v.status),
+            other => panic!(
+                "expected animation, got {:?} (status {})",
+                other.as_ref().map(|c| c.summary()),
+                v.status
+            ),
         }
         assert!(v.next_tick.is_some(), "playing animation schedules ticks");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1370,13 +2170,22 @@ mod tests {
         // Rows start at list_y + 2, each layout.row_h tall (see draw_list).
         let y0 = (layout.list_y + 2) as f64;
         assert_eq!(list_row_at(&layout, 0, 10.0, y0, 10), Some(0));
-        assert_eq!(list_row_at(&layout, 0, 10.0, y0 + layout.row_h as f64 - 0.1, 10), Some(0));
-        assert_eq!(list_row_at(&layout, 0, 10.0, y0 + layout.row_h as f64, 10), Some(1));
+        assert_eq!(
+            list_row_at(&layout, 0, 10.0, y0 + layout.row_h as f64 - 0.1, 10),
+            Some(0)
+        );
+        assert_eq!(
+            list_row_at(&layout, 0, 10.0, y0 + layout.row_h as f64, 10),
+            Some(1)
+        );
         assert_eq!(list_row_at(&layout, 5, 10.0, y0, 10), Some(5));
         // Above first row, right of list panel, past last entry, below viewport.
         assert_eq!(list_row_at(&layout, 0, 10.0, y0 - 0.1, 10), None);
         assert_eq!(list_row_at(&layout, 0, layout.list_w as f64, y0, 10), None);
-        assert_eq!(list_row_at(&layout, 0, 10.0, y0 + 3.0 * layout.row_h as f64, 3), None);
+        assert_eq!(
+            list_row_at(&layout, 0, 10.0, y0 + 3.0 * layout.row_h as f64, 3),
+            None
+        );
         let below = y0 + layout.list_h_rows as f64 * layout.row_h as f64;
         assert_eq!(list_row_at(&layout, 0, 10.0, below, 1000), None);
         assert_eq!(list_row_at(&layout, 0, 10.0, y0, 0), None);
@@ -1385,19 +2194,43 @@ mod tests {
     #[test]
     fn in_preview_includes_border() {
         let layout = Layout::new(1024, 640);
-        assert!(in_preview(&layout, (layout.prev_x - 2) as f64, (layout.prev_y - 2) as f64));
-        assert!(in_preview(&layout, (layout.prev_x + layout.prev_w + 1) as f64, 100.0));
+        assert!(in_preview(
+            &layout,
+            (layout.prev_x - 2) as f64,
+            (layout.prev_y - 2) as f64
+        ));
+        assert!(in_preview(
+            &layout,
+            (layout.prev_x + layout.prev_w + 1) as f64,
+            100.0
+        ));
         assert!(!in_preview(&layout, (layout.prev_x - 3) as f64, 100.0));
-        assert!(!in_preview(&layout, (layout.prev_x + layout.prev_w + 2) as f64, 100.0));
+        assert!(!in_preview(
+            &layout,
+            (layout.prev_x + layout.prev_w + 2) as f64,
+            100.0
+        ));
         assert!(!in_preview(&layout, 500.0, (layout.prev_y - 3) as f64));
     }
 
     #[test]
     fn double_click_window() {
         let t0 = Instant::now();
-        assert!(is_double_click(Some((t0, 2)), t0 + Duration::from_millis(400), 2));
-        assert!(!is_double_click(Some((t0, 2)), t0 + Duration::from_millis(600), 2));
-        assert!(!is_double_click(Some((t0, 2)), t0 + Duration::from_millis(100), 3));
+        assert!(is_double_click(
+            Some((t0, 2)),
+            t0 + Duration::from_millis(400),
+            2
+        ));
+        assert!(!is_double_click(
+            Some((t0, 2)),
+            t0 + Duration::from_millis(600),
+            2
+        ));
+        assert!(!is_double_click(
+            Some((t0, 2)),
+            t0 + Duration::from_millis(100),
+            3
+        ));
         assert!(!is_double_click(None, t0, 2));
     }
 
@@ -1405,16 +2238,34 @@ mod tests {
     fn wheel_steps_sign_and_fractional_accumulation() {
         let mut accum = 0.0;
         // Scroll down (negative amount) moves selection down.
-        assert_eq!(wheel_selection_steps(&mut accum, MouseScrollDelta::LineDelta(0.0, -1.0)), 1);
-        assert_eq!(wheel_selection_steps(&mut accum, MouseScrollDelta::LineDelta(0.0, 1.0)), -1);
+        assert_eq!(
+            wheel_selection_steps(&mut accum, MouseScrollDelta::LineDelta(0.0, -1.0)),
+            1
+        );
+        assert_eq!(
+            wheel_selection_steps(&mut accum, MouseScrollDelta::LineDelta(0.0, 1.0)),
+            -1
+        );
         // Fractional notches accumulate until a whole notch is reached.
-        assert_eq!(wheel_selection_steps(&mut accum, MouseScrollDelta::LineDelta(0.0, 0.4)), 0);
-        assert_eq!(wheel_selection_steps(&mut accum, MouseScrollDelta::LineDelta(0.0, 0.4)), 0);
-        assert_eq!(wheel_selection_steps(&mut accum, MouseScrollDelta::LineDelta(0.0, 0.4)), -1);
+        assert_eq!(
+            wheel_selection_steps(&mut accum, MouseScrollDelta::LineDelta(0.0, 0.4)),
+            0
+        );
+        assert_eq!(
+            wheel_selection_steps(&mut accum, MouseScrollDelta::LineDelta(0.0, 0.4)),
+            0
+        );
+        assert_eq!(
+            wheel_selection_steps(&mut accum, MouseScrollDelta::LineDelta(0.0, 0.4)),
+            -1
+        );
         // Pixel deltas: 50px per notch, as in depgui.
         accum = 0.0;
         let px = winit::dpi::PhysicalPosition::new(0.0, -100.0);
-        assert_eq!(wheel_selection_steps(&mut accum, MouseScrollDelta::PixelDelta(px)), 2);
+        assert_eq!(
+            wheel_selection_steps(&mut accum, MouseScrollDelta::PixelDelta(px)),
+            2
+        );
     }
 
     #[test]
@@ -1435,7 +2286,13 @@ mod tests {
         assert_eq!(v.selected, 1);
         assert!(v.content.is_none());
         // Clicking the already-selected row previews it.
-        assert!(v.click_at(&layout, 10.0, row_y(1), t0 + Duration::from_secs(5), &mut last));
+        assert!(v.click_at(
+            &layout,
+            10.0,
+            row_y(1),
+            t0 + Duration::from_secs(5),
+            &mut last
+        ));
         assert!(matches!(v.content, Some(Content::Shape { .. })));
         // Click outside both panels is unhandled.
         assert!(!v.click_at(&layout, 10.0, 5.0, t0, &mut last));
@@ -1506,7 +2363,11 @@ mod tests {
 
     #[test]
     fn search_matches_case_insensitive_and_status() {
-        let labels = vec!["Alpha.SHP".to_string(), "beta.PAL".to_string(), "ALPHABET.SHP".to_string()];
+        let labels = vec![
+            "Alpha.SHP".to_string(),
+            "beta.PAL".to_string(),
+            "ALPHABET.SHP".to_string(),
+        ];
         assert_eq!(search_matches(&labels, "alpha"), vec![0, 2]);
         assert_eq!(search_matches(&labels, "ALPHA"), vec![0, 2]);
         assert!(search_matches(&labels, "").is_empty());
@@ -1516,14 +2377,23 @@ mod tests {
         assert_eq!(match_at_or_after(&[0, 2], 3), Some(0));
         assert_eq!(next_search_match(&[0, 2], 0), Some(2));
         assert_eq!(next_search_match(&[0, 2], 2), Some(0));
-        assert_eq!(format_search_status("alpha", &[0, 2], 2), "/alpha: 2/2 matches");
+        assert_eq!(
+            format_search_status("alpha", &[0, 2], 2),
+            "/alpha: 2/2 matches"
+        );
         assert_eq!(format_search_status("zzz", &[], 0), "no match for 'zzz'");
     }
 
     #[test]
     fn open_status_zero_assets_and_counts() {
-        assert_eq!(format_open_status(Path::new("/tmp/empty"), 0, false), "no known assets in /tmp/empty");
-        assert_eq!(format_open_status(Path::new("/tmp/empty.mix"), 0, true), "no known assets in /tmp/empty.mix");
+        assert_eq!(
+            format_open_status(Path::new("/tmp/empty"), 0, false),
+            "no known assets in /tmp/empty"
+        );
+        assert_eq!(
+            format_open_status(Path::new("/tmp/empty.mix"), 0, true),
+            "no known assets in /tmp/empty.mix"
+        );
         assert_eq!(
             format_open_status(Path::new("/tmp/dir"), 3, false),
             "/tmp/dir: 3 assets — Up/Down select, Enter preview, q quit"
@@ -1596,7 +2466,6 @@ mod tests {
             viewer: v,
             window: None,
             initial_path: None,
-            ctx: None,
             cursor: (0.0, 0.0),
             last_click: None,
             wheel_accum: 0.0,
@@ -1607,5 +2476,767 @@ mod tests {
         assert!(l2.contains("Left/Right frame (no list)"), "{l2}");
         assert!(l2.contains("/ search"), "{l2}");
         assert!(l2.contains("F2 font scale"), "{l2}");
+    }
+    #[test]
+    fn audio_playback_toggle_position_pause_resume_end() {
+        let mut v = Viewer::new(None);
+        v.audio_spawn = false;
+        v.content = Some(Content::Audio {
+            audio: cnc_aud::Audio {
+                sample_rate: 1000,
+                channels: 1,
+                samples: vec![100; 1000],
+            },
+            title: "t.aud".into(),
+        });
+        let t0 = Instant::now();
+        assert_eq!(v.audio_position(t0), Duration::ZERO);
+        assert!(v.audio_summary(t0).contains("(paused)"));
+        v.toggle_audio_play(t0);
+        assert!(v.audio_playback.playing);
+        assert_eq!(
+            v.audio_position(t0 + Duration::from_millis(500)),
+            Duration::from_millis(500)
+        );
+        let head = v.audio_playhead(t0 + Duration::from_millis(500)).unwrap();
+        assert!((head - 0.5).abs() < 0.01, "playhead {head}");
+        assert!(v
+            .audio_summary(t0 + Duration::from_millis(500))
+            .contains("(playing)"));
+        assert!(
+            v.audio_summary(t0).contains("0.50/1.00")
+                || v.audio_summary(t0 + Duration::from_millis(500))
+                    .contains("0.50/1.00")
+        );
+        // Pause freezes position.
+        v.toggle_audio_play(t0 + Duration::from_millis(600));
+        assert!(!v.audio_playback.playing);
+        assert_eq!(
+            v.audio_position(t0 + Duration::from_secs(5)),
+            Duration::from_millis(600)
+        );
+        // Resume, then tick past the end clamps and stops.
+        v.toggle_audio_play(t0 + Duration::from_secs(5));
+        assert!(v.audio_playback.playing);
+        assert_eq!(
+            v.audio_position(t0 + Duration::from_millis(5500)),
+            Duration::from_secs(1)
+        );
+        assert!(v.on_tick(t0 + Duration::from_secs(6)));
+        assert!(!v.audio_playback.playing);
+        assert_eq!(v.audio_playback.offset, Duration::from_secs(1));
+        assert!(v.status.contains("(paused)"), "status: {}", v.status);
+        assert!(v.status.contains("1.00/1.00"), "status: {}", v.status);
+        // Play again from the end restarts at zero.
+        v.toggle_audio_play(t0 + Duration::from_secs(7));
+        assert_eq!(
+            v.audio_position(t0 + Duration::from_secs(7)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn audio_wav_replace_removes_old_and_reap_clears_child() {
+        let dir = std::env::temp_dir().join(format!("cncviewer-wavreplace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.wav");
+        let new = dir.join("new.wav");
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        let mut v = Viewer::new(None);
+        v.audio_wav = Some(old.clone());
+        v.set_audio_wav(new.clone());
+        assert!(!old.exists(), "old wav removed on replace");
+        assert!(new.exists(), "new wav kept");
+        assert_eq!(v.audio_wav.as_deref(), Some(new.as_path()));
+        // Finished child is reaped: handle cleared, status stored.
+        let child = std::process::Command::new("true")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        v.audio_child = Some(child);
+        let mut reaped = false;
+        for _ in 0..100 {
+            if v.reap_audio_child() {
+                reaped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(reaped, "finished child reaped");
+        assert!(v.audio_child.is_none());
+        assert!(v.audio_child_status.is_some_and(|s| s.success()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_toggle_play_key_path() {
+        let mut v = Viewer::new(None);
+        v.audio_spawn = false;
+        v.content = Some(Content::Audio {
+            audio: cnc_aud::Audio {
+                sample_rate: 22050,
+                channels: 1,
+                samples: vec![0; 22050],
+            },
+            title: "t.aud".into(),
+        });
+        v.toggle_play();
+        assert!(v.audio_playback.playing);
+        assert!(v.status.contains("(playing)"), "status: {}", v.status);
+        v.toggle_play();
+        assert!(!v.audio_playback.playing);
+        assert!(v.status.contains("(paused)"), "status: {}", v.status);
+    }
+
+    #[test]
+    fn export_all_shape_writes_unique_frame_files() {
+        let dir = tmpdir("exportall");
+        let path = dir.join("t.shp");
+        write_shp(&path, 3);
+        let mut v = Viewer::new(None);
+        v.open(&path);
+        let n = v.export_all_in(&dir);
+        assert_eq!(n, 3);
+        assert_eq!(v.status, "saved 3 frames");
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".png"))
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 3, "files: {names:?}");
+        assert!(names[0].contains("_f0000.png"), "{names:?}");
+        assert!(names[2].contains("_f0002.png"), "{names:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_all_audio_unsupported_and_unique_names() {
+        let mut v = Viewer::new(None);
+        v.audio_spawn = false;
+        v.content = Some(Content::Audio {
+            audio: cnc_aud::Audio {
+                sample_rate: 22050,
+                channels: 1,
+                samples: vec![0; 10],
+            },
+            title: "t.aud".into(),
+        });
+        assert_eq!(v.export_all_in(Path::new(".")), 0);
+        assert!(v.status.contains("not supported"), "status: {}", v.status);
+        let a = unique_export_name(1700000000000, "shp", 0, 0);
+        let b = unique_export_name(1700000000000, "shp", 1, 0);
+        let c = unique_export_name(1700000000000, "shp", 0, 1);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a, "cncviewer_1700000000000_shp_0_f0000.png");
+    }
+
+    #[test]
+    fn recent_path_shown_on_close_and_reopens() {
+        let dir = tmpdir("recent");
+        let path = dir.join("t.shp");
+        write_shp(&path, 1);
+        let mut v = Viewer::new(None);
+        v.reopen_recent();
+        assert_eq!(v.status, "no recent file to reopen");
+        v.open(&path);
+        assert_eq!(v.recent_path, Some(path.clone()));
+        v.close();
+        assert!(v.status.contains("r reopen"), "status: {}", v.status);
+        assert!(v.status.contains("t.shp"), "status: {}", v.status);
+        v.reopen_recent();
+        assert!(
+            matches!(v.content, Some(Content::Shape { .. })),
+            "status: {}",
+            v.status
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_png_font_writes_file() {
+        let dir = tmpdir("savefont");
+        let mut v = Viewer::new(None);
+        v.content = Some(Content::Font {
+            image: cnc_imaging::Image::from_rgba(2, 2, vec![255u8; 16]).unwrap(),
+            glyph_count: 3,
+            title: "font.fnt".into(),
+        });
+        v.save_png_in(&dir);
+        let name = v
+            .status
+            .strip_prefix("saved ")
+            .expect(&v.status)
+            .to_string();
+        assert!(name.contains("_fnt_"), "name: {name}");
+        assert!(dir.join(&name).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn paint_test_viewer() -> Viewer {
+        let mut pal = [0u8; 768];
+        for i in 0..256usize {
+            pal[i * 3] = i as u8;
+            pal[i * 3 + 1] = (255 - i) as u8;
+            pal[i * 3 + 2] = 7;
+        }
+        let frames: Vec<cnc_shp::ShapeFrame> = (0..2usize)
+            .map(|_| cnc_shp::ShapeFrame {
+                remap: None,
+                indices: vec![9u8; 8 * 6],
+            })
+            .collect();
+        let mut v = Viewer::new(None);
+        v.content = Some(Content::Shape {
+            shape: cnc_shp::Shape {
+                width: 8,
+                height: 6,
+                frames,
+            },
+            frame: 0,
+            palette: pal,
+            palette_warning: None,
+        });
+        v.refresh_status();
+        v
+    }
+
+    #[test]
+    fn paint_pixel_bounds_index_and_frame() {
+        let mut v = paint_test_viewer();
+        assert!(!v.paint_at_pixel(1, 1), "paint off must not paint");
+        v.toggle_paint_mode();
+        assert!(v.paint_mode);
+        v.paint_index = 42;
+        assert!(v.paint_at_pixel(3, 2));
+        assert_eq!(v.paint_cursor, (3, 2));
+        assert!(!v.paint_at_pixel(-1, 0));
+        assert!(!v.paint_at_pixel(8, 0));
+        assert!(!v.paint_at_pixel(0, 6));
+        assert!(!v.paint_at_pixel(0, -1));
+        v.advance_frame(1);
+        assert!(v.status.contains("PAINT idx 42"), "status: {}", v.status);
+        assert!(v.status.contains("rgb(42,213,7)"), "status: {}", v.status);
+        assert!(v.paint_at_pixel(3, 2));
+        v.paint_index = 0;
+        assert!(v.paint_at_pixel(0, 0));
+        let (f0, f1) = match &v.content {
+            Some(Content::Shape { shape, .. }) => (
+                shape.frames[0].indices.clone(),
+                shape.frames[1].indices.clone(),
+            ),
+            _ => panic!("shape"),
+        };
+        assert_eq!(f0[2 * 8 + 3], 42);
+        assert_eq!(f0[0], 9, "frame 0 untouched by frame 1 paint");
+        assert_eq!(f1[2 * 8 + 3], 42);
+        assert_eq!(f1[0], 0, "index 0 erases");
+    }
+
+    #[test]
+    fn paint_index_cycle_wraps_and_requires_paint_mode() {
+        let mut v = paint_test_viewer();
+        v.paint_index = 255;
+        v.cycle_paint_index(1);
+        assert_eq!(v.paint_index, 255, "cycle is a no-op when paint is off");
+        v.toggle_paint_mode();
+        v.cycle_paint_index(1);
+        assert_eq!(v.paint_index, 0);
+        assert!(v.status.contains("transparent"), "status: {}", v.status);
+        v.cycle_paint_index(-1);
+        assert_eq!(v.paint_index, 255);
+        v.cycle_paint_index(1);
+        v.cycle_paint_index(1);
+        assert_eq!(v.paint_index, 1);
+    }
+
+    #[test]
+    fn paint_toggle_shape_only_and_cursor_move_paints() {
+        let mut v = Viewer::new(None);
+        v.toggle_paint_mode();
+        assert!(!v.paint_mode);
+        assert!(v.status.contains("SHP only"), "status: {}", v.status);
+        let mut v = paint_test_viewer();
+        v.toggle_paint_mode();
+        v.paint_index = 5;
+        v.move_paint_cursor(100, 100);
+        assert_eq!(v.paint_cursor, (7, 5), "cursor clamps to frame");
+        let idx = match &v.content {
+            Some(Content::Shape { shape, .. }) => shape.frames[0].indices[5 * 8 + 7],
+            _ => panic!("shape"),
+        };
+        assert_eq!(idx, 5);
+        v.toggle_paint_mode();
+        assert!(!v.paint_mode);
+        assert!(v.status.contains("SHP: 8x6"), "status: {}", v.status);
+        v.move_paint_cursor(-1, 0);
+        assert_eq!(v.paint_cursor, (7, 5), "cursor frozen when paint is off");
+    }
+
+    #[test]
+    fn paint_at_screen_maps_through_preview_rect() {
+        let mut v = paint_test_viewer();
+        v.toggle_paint_mode();
+        v.paint_index = 77;
+        let layout = Layout::new(1280, 800);
+        let (dx, dy, dw, dh) = render::shape_preview_rect(&layout, 8, 6, 2);
+        let sx = dx as f64 + (2.5 * dw as f64 / 8.0);
+        let sy = dy as f64 + (1.5 * dh as f64 / 6.0);
+        assert!(v.paint_at_screen(&layout, sx, sy));
+        assert_eq!(v.paint_cursor, (2, 1));
+        assert!(!v.paint_at_screen(&layout, 0.0, 0.0));
+        assert!(!v.paint_at_screen(&layout, dx as f64 - 5.0, sy));
+        let idx = match &v.content {
+            Some(Content::Shape { shape, .. }) => shape.frames[0].indices[8 + 2],
+            _ => panic!("shape"),
+        };
+        assert_eq!(idx, 77);
+    }
+
+    #[test]
+    fn paint_save_shp_roundtrip_and_encode_error() {
+        let dir = tmpdir("paint-save");
+        let mut v = paint_test_viewer();
+        v.toggle_paint_mode();
+        v.paint_index = 42;
+        assert!(v.paint_at_pixel(3, 2));
+        v.advance_frame(1);
+        v.paint_index = 7;
+        assert!(v.paint_at_pixel(0, 5));
+        let expected: Vec<Vec<u8>> = match &v.content {
+            Some(Content::Shape { shape, .. }) => {
+                shape.frames.iter().map(|f| f.indices.clone()).collect()
+            }
+            _ => panic!("shape"),
+        };
+        v.save_shp_in(&dir);
+        let name = v
+            .status
+            .strip_prefix("saved ")
+            .expect(&v.status)
+            .to_string();
+        assert!(name.ends_with(".shp"), "name: {name}");
+        assert!(name.contains("_shp_"), "name: {name}");
+        let bytes = std::fs::read(dir.join(&name)).unwrap();
+        let decoded = cnc_shp::decode(&bytes).unwrap();
+        assert_eq!(decoded.width, 8);
+        assert_eq!(decoded.height, 6);
+        assert_eq!(decoded.frames.len(), 2);
+        for (i, f) in decoded.frames.iter().enumerate() {
+            assert_eq!(f.indices, expected[i], "frame {i}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        let dir = tmpdir("paint-save-err");
+        let mut v = paint_test_viewer();
+        if let Some(Content::Shape { shape, .. }) = &mut v.content {
+            shape.frames[0].indices.truncate(3);
+        }
+        v.toggle_paint_mode();
+        v.save_shp_in(&dir);
+        assert!(v.status.contains("save SHP failed"), "status: {}", v.status);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    fn audit_palette() -> [u8; 768] {
+        let mut pal = [0u8; 768];
+        for i in 0..256usize {
+            pal[i * 3] = i as u8;
+            pal[i * 3 + 1] = (255 - i) as u8;
+            pal[i * 3 + 2] = ((i * 37) % 256) as u8;
+        }
+        pal
+    }
+    fn audit_entries() -> Vec<ListEntry> {
+        let mk = |label: &str, kind: AssetKind, mix_id: Option<u32>| ListEntry {
+            label: label.to_string(),
+            path: PathBuf::from("/tmp/assets").join(label),
+            mix_id,
+            kind,
+        };
+        vec![
+            mk("TANK.SHP", AssetKind::Shp, None),
+            mk(
+                "VERYLONGFILENAME_INFANTRY_UNIT_01.SHP",
+                AssetKind::Shp,
+                None,
+            ),
+            mk("ICON.PCX", AssetKind::Image, None),
+            mk("theme.aud", AssetKind::Aud, None),
+            mk("units.pal", AssetKind::Pal, None),
+            mk("1A2B3C4D.bin", AssetKind::Unknown, Some(0x1A2B3C4D)),
+            mk("intro.vqa", AssetKind::Vqa, None),
+            mk("font.fnt", AssetKind::Fnt, None),
+            mk("terrain.tem", AssetKind::Tileset, None),
+        ]
+    }
+    fn audit_image() -> cnc_imaging::Image {
+        let (w, h) = (64u32, 48u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let o = ((y * w + x) * 4) as usize;
+                rgba[o] = (x * 4) as u8;
+                rgba[o + 1] = (y * 5) as u8;
+                rgba[o + 2] = 128;
+                rgba[o + 3] = 255;
+            }
+        }
+        cnc_imaging::Image::from_rgba(w, h, rgba).unwrap()
+    }
+    fn audit_states() -> Vec<(String, Viewer)> {
+        let pal = audit_palette();
+        let mut out: Vec<(String, Viewer)> = Vec::new();
+        out.push(("empty".into(), Viewer::new(None)));
+        let mut v = Viewer::new(None);
+        v.entries = audit_entries();
+        v.selected = 1;
+        v.status = format_open_status(Path::new("/tmp/assets"), v.entries.len(), false);
+        out.push(("list".into(), v));
+        let mut v = Viewer::new(None);
+        v.entries = audit_entries();
+        v.selected = 0;
+        v.status = format_open_status(Path::new("/tmp/assets"), v.entries.len(), false);
+        v.content = Some(Content::Image {
+            image: audit_image(),
+            title: "icon.pcx".into(),
+        });
+        v.status = "icon.pcx: 64x48".into();
+        out.push(("list_image".into(), v));
+        let mut v = Viewer::new(None);
+        v.content = Some(Content::Image {
+            image: audit_image(),
+            title: "icon.pcx".into(),
+        });
+        v.status = "icon.pcx: 64x48".into();
+        out.push(("image".into(), v));
+        let mut v = Viewer::new(None);
+        let frames: Vec<cnc_shp::ShapeFrame> = (0..8usize)
+            .map(|f| cnc_shp::ShapeFrame {
+                remap: None,
+                indices: (0..48 * 32usize)
+                    .map(|i| ((i + f * 13) % 256) as u8)
+                    .collect(),
+            })
+            .collect();
+        v.content = Some(Content::Shape {
+            shape: cnc_shp::Shape {
+                width: 48,
+                height: 32,
+                frames,
+            },
+            frame: 2,
+            palette: pal,
+            palette_warning: None,
+        });
+        v.warning = Some("no palette found; using grayscale ramp".into());
+        v.status = "SHP: 48x32, frame 3/8".into();
+        out.push(("shape_warn".into(), v));
+        let mut v = Viewer::new(None);
+        let frames: Vec<cnc_shp::ShapeFrame> = (0..8usize)
+            .map(|f| cnc_shp::ShapeFrame {
+                remap: None,
+                indices: (0..48 * 32usize)
+                    .map(|i| ((i + f * 13) % 256) as u8)
+                    .collect(),
+            })
+            .collect();
+        v.content = Some(Content::Shape {
+            shape: cnc_shp::Shape {
+                width: 48,
+                height: 32,
+                frames,
+            },
+            frame: 2,
+            palette: pal,
+            palette_warning: Some("no palette found; using grayscale ramp".into()),
+        });
+        v.warning = Some("no palette found; using grayscale ramp".into());
+        v.toggle_paint_mode();
+        v.paint_index = 42;
+        v.refresh_status();
+        for y in 4..8i64 {
+            for x in 4..10i64 {
+                assert!(v.paint_at_pixel(x, y));
+            }
+        }
+        assert!(v.paint_at_pixel(20, 15));
+        out.push(("shape_paint".into(), v));
+        let mut v = Viewer::new(None);
+        let frames: Vec<Vec<u8>> = (0..3usize)
+            .map(|f| {
+                (0..64 * 48usize)
+                    .map(|i| ((i + f * 29) % 256) as u8)
+                    .collect()
+            })
+            .collect();
+        v.content = Some(Content::Animation {
+            anim: cnc_vqa::Animation {
+                width: 64,
+                height: 48,
+                fps: 15.0,
+                frames,
+                palette: Some(pal),
+                frame_palettes: Vec::new(),
+            },
+            frame: 1,
+            playing: true,
+            palette: pal,
+            palette_warning: None,
+        });
+        v.status = "ANIM: 64x48, 15 fps, frame 2/3".into();
+        out.push(("anim".into(), v));
+        let mut v = Viewer::new(None);
+        v.content = Some(Content::Audio {
+            audio: cnc_aud::Audio {
+                sample_rate: 22050,
+                channels: 1,
+                samples: (0..22050usize)
+                    .map(|i| ((i as f32 * 0.05).sin() * 28000.0) as i16)
+                    .collect(),
+            },
+            title: "theme.aud".into(),
+        });
+        v.status = "AUD: 22050 Hz, 1 ch, 1.00 s".into();
+        out.push(("audio".into(), v));
+        let mut v = Viewer::new(None);
+        v.content = Some(Content::Palette {
+            palette: pal,
+            title: "units.pal".into(),
+        });
+        v.status = "units.pal: 256 colors".into();
+        out.push(("palette".into(), v));
+        let mut v = Viewer::new(None);
+        let font = cnc_fnt::Font {
+            height: 8,
+            max_width: 6,
+            glyphs: (0..32usize)
+                .map(|i| cnc_fnt::Glyph {
+                    width: 5,
+                    height: 7,
+                    y_offset: 0,
+                    pixels: (0..35usize).map(|j| ((i + j) % 16) as u8).collect(),
+                })
+                .collect(),
+        };
+        let atlas = cnc_fnt::preview_image(&font);
+        v.status = format!(
+            "FNT font.fnt: {} glyphs, atlas {}x{}",
+            font.glyphs.len(),
+            atlas.width,
+            atlas.height
+        );
+        v.content = Some(Content::Font {
+            image: atlas,
+            glyph_count: font.glyphs.len(),
+            title: "font.fnt".into(),
+        });
+        out.push(("font".into(), v));
+        let mut v = Viewer::new(None);
+        let (tw, th) = (96u32, 48u32);
+        let mut rgba = vec![0u8; (tw * th * 4) as usize];
+        for y in 0..th {
+            for x in 0..tw {
+                let o = ((y * tw + x) * 4) as usize;
+                rgba[o] = (x * 2) as u8;
+                rgba[o + 1] = (y * 5) as u8;
+                rgba[o + 2] = 90;
+                rgba[o + 3] = 255;
+            }
+        }
+        v.content = Some(Content::Tileset {
+            image: cnc_imaging::Image::from_rgba(tw, th, rgba).unwrap(),
+            title: "terrain.tem".into(),
+            icon_count: 8,
+            image_count: 4,
+            red_alert: false,
+        });
+        v.status = "TILESET terrain.tem: 8 cells, 4 icons, 96x48".into();
+        out.push(("tileset".into(), v));
+        let audit_map_text = "[Basic]\nName=Audit Canyon\n\n[Map]\nX=0\nY=0\nWidth=24\nHeight=18\nTheater=temperate\n\n[Terrain]\n0=TC01\n5=TC02\n47=TC03\n100=TC04\n431=TC05\n\n[Overlay]\n10=OV01\n200=OV02\n\n[Smudge]\n55=SM01\n\n[Units]\n000=GoodGuy,MTNK,256,42,0,Guard,0,None\n001=GoodGuy,ARTY,256,300,0,Guard,0,None\n\n[Structures]\n000=GoodGuy,FACT,256,77,0,Guard,0,None\n\n[Infantry]\n000=GoodGuy,E1,256,123,0,Guard,0,None\n";
+        let audit_map = cnc_map::parse_ini(audit_map_text).unwrap();
+        let mut v = Viewer::new(None);
+        v.entries = audit_entries();
+        v.selected = 0;
+        v.content = Some(Content::Map {
+            map: audit_map.clone(),
+            title: "scm12ea.ini".into(),
+            bin_unsupported: false,
+            map_pack: None,
+            map_warning: None,
+        });
+        v.status = v.content.as_ref().unwrap().summary();
+        out.push(("map".into(), v));
+        let mut tiles = vec![0xFFFFu16; 16384];
+        for (i, t) in tiles.iter_mut().enumerate() {
+            if i % 16 != 0 {
+                *t = (i % 251) as u16;
+            }
+        }
+        let mut extra = vec![0u8; 16384];
+        for (i, e) in extra.iter_mut().enumerate() {
+            *e = (i % 5) as u8;
+        }
+        let mut v = Viewer::new(None);
+        v.entries = audit_entries();
+        v.selected = 0;
+        v.content = Some(Content::Map {
+            map: audit_map.clone(),
+            title: "scm12ea.ini".into(),
+            bin_unsupported: false,
+            map_pack: Some(cnc_map::MapPackData { tiles, extra }),
+            map_warning: None,
+        });
+        v.status = v.content.as_ref().unwrap().summary();
+        out.push(("map_pack".into(), v));
+        let mut v = Viewer::new(None);
+        v.entries = audit_entries();
+        v.selected = 0;
+        v.content = Some(Content::Map {
+            map: audit_map,
+            title: "scm12ea.ini".into(),
+            bin_unsupported: true,
+            map_pack: None,
+            map_warning: None,
+        });
+        v.status = v.content.as_ref().unwrap().summary();
+        out.push(("map_bin".into(), v));
+        let mut v = Viewer::new(None);
+        v.audio_spawn = false;
+        v.content = Some(Content::Audio {
+            audio: cnc_aud::Audio {
+                sample_rate: 22050,
+                channels: 1,
+                samples: (0..22050usize)
+                    .map(|i| ((i as f32 * 0.05).sin() * 28000.0) as i16)
+                    .collect(),
+            },
+            title: "theme.aud".into(),
+        });
+        v.toggle_audio_play(Instant::now());
+        v.audio_playback.offset = Duration::from_millis(400);
+        // Pin the playhead at 0.40 s for every audit render size.
+        v.audio_playback.started_at = Some(Instant::now() + Duration::from_secs(3600));
+        v.refresh_status();
+        out.push(("audio_playing".into(), v));
+        let mut v = Viewer::new(None);
+        v.entries = audit_entries();
+        v.start_search();
+        for c in "tank".chars() {
+            v.search_push(c);
+        }
+        out.push(("search".into(), v));
+        let mut v = Viewer::new(None);
+        v.entries = audit_entries();
+        v.start_search();
+        for c in "zz".chars() {
+            v.search_push(c);
+        }
+        out.push(("search_nomatch".into(), v));
+        let mut v = Viewer::new(None);
+        v.status = format_open_status(Path::new("/tmp/empty_dir"), 0, false);
+        out.push(("zero".into(), v));
+        let mut v = Viewer::new(None);
+        v.close();
+        out.push(("closed".into(), v));
+        let mut v = Viewer::new(None);
+        v.recent_path = Some(PathBuf::from("/tmp/assets/TANK.SHP"));
+        v.close();
+        out.push(("closed_recent".into(), v));
+        out
+    }
+    fn audit_render_one(v: &Viewer, w: i64, h: i64, path: &Path) {
+        let layout = Layout::new_with_scale(w, h, v.font_scale);
+        let mut line1 = v.status.clone();
+        if let Some(warn) = &v.warning {
+            line1.push_str("  |  ");
+            if warn.starts_with("warning:") {
+                line1.push_str(warn);
+            } else {
+                line1.push_str(&format!("warning: {warn}"));
+            }
+        }
+        let mut canvas = Canvas::new(w as usize, h as usize);
+        canvas.clear(render::COLOR_BG);
+        draw_status(&mut canvas, &layout, [&line1, &v.status_line2()]);
+        draw_list(&mut canvas, &layout, &v.entries, v.selected, v.list_offset);
+        draw_preview_paint(
+            &mut canvas,
+            &layout,
+            v.content.as_ref(),
+            v.audio_playhead(Instant::now()),
+            v.paint_overlay(),
+        );
+        let mut rgba = Vec::with_capacity(canvas.pixels.len() * 4);
+        for px in &canvas.pixels {
+            rgba.push((px >> 16) as u8);
+            rgba.push((px >> 8) as u8);
+            rgba.push(*px as u8);
+            rgba.push(255);
+        }
+        cnc_imaging::Image::from_rgba(w as u32, h as u32, rgba)
+            .unwrap()
+            .save(path)
+            .unwrap();
+    }
+    #[test]
+    fn open_map_file_status_and_bin_note() {
+        let dir = tmpdir("open-map");
+        let path = dir.join("sc.ini");
+        std::fs::write(&path, "[Map]\nX=0\nY=0\nWidth=8\nHeight=6\nTheater=desert\n\n[Terrain]\n0=TC01\n\n[Units]\n000=GoodGuy,MTNK,256,42,0,Guard,0,None\n").unwrap();
+        let mut v = Viewer::new(None);
+        v.open(&path);
+        assert!(
+            matches!(v.content, Some(Content::Map { .. })),
+            "status: {}",
+            v.status
+        );
+        assert!(
+            v.status.starts_with("MAP sc.ini: 8x6 desert, 2 placements"),
+            "status: {}",
+            v.status
+        );
+        std::fs::write(dir.join("sc.BIN"), vec![0u8; 100]).unwrap();
+        let mut v = Viewer::new(None);
+        v.open(&path);
+        assert!(v.status.contains("BIN unsupported"), "status: {}", v.status);
+        std::fs::write(dir.join("sc.BIN"), vec![0u8; 8192]).unwrap();
+        let mut v = Viewer::new(None);
+        v.open(&path);
+        assert!(
+            !v.status.contains("BIN unsupported"),
+            "status: {}",
+            v.status
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn audit_render_matrix() {
+        let Ok(dir) = std::env::var("CNCVIEWER_AUDIT_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sizes = [
+            ("1280x800", 1280i64, 800i64),
+            ("1024x768", 1024, 768),
+            ("480x600", 480, 600),
+            ("320x240", 320, 240),
+        ];
+        for (sname, w, h) in sizes {
+            for (name, v) in audit_states() {
+                audit_render_one(&v, w, h, &dir.join(format!("{name}_{sname}.png")));
+            }
+        }
+        for (sname, w, h) in [("1024x768s2", 1024i64, 768i64), ("320x240s2", 320, 240)] {
+            for (name, mut v) in audit_states() {
+                v.set_font_scale(2);
+                audit_render_one(&v, w, h, &dir.join(format!("{name}_{sname}.png")));
+            }
+        }
     }
 }

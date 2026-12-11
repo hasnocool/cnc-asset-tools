@@ -21,15 +21,6 @@ impl Level {
             Level::Error => "ERROR",
         }
     }
-
-    pub fn color(self) -> u32 {
-        match self {
-            Level::Debug => 0x00_88_99_AA,
-            Level::Info => 0x00_CC_CC_DD,
-            Level::Warn => 0x00_FF_D8_6C,
-            Level::Error => 0x00_FF_88_88,
-        }
-    }
 }
 
 pub struct Line {
@@ -83,10 +74,6 @@ impl Log {
 
     pub fn info(&mut self, text: impl Into<String>) {
         self.log(Level::Info, text);
-    }
-
-    pub fn warn(&mut self, text: impl Into<String>) {
-        self.log(Level::Warn, text);
     }
 
     pub fn error(&mut self, text: impl Into<String>) {

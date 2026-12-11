@@ -1,6 +1,7 @@
 use std::path::Path;
 
 pub mod bmp;
+pub mod font;
 pub mod pcx;
 pub mod png;
 pub mod ppm;
@@ -32,7 +33,9 @@ pub(crate) fn checked_rgba_len(width: u32, height: u32) -> Result<usize, ImageEr
 
 pub(crate) fn checked_byte_len(pixels: usize, bytes_per_pixel: usize) -> Result<usize, ImageError> {
     pixels.checked_mul(bytes_per_pixel).ok_or_else(|| {
-        ImageError::Unsupported(format!("{pixels} pixels x {bytes_per_pixel} bytes overflow"))
+        ImageError::Unsupported(format!(
+            "{pixels} pixels x {bytes_per_pixel} bytes overflow"
+        ))
     })
 }
 
@@ -73,7 +76,11 @@ impl Image {
                 expected_len
             )));
         }
-        Ok(Image { width, height, rgba })
+        Ok(Image {
+            width,
+            height,
+            rgba,
+        })
     }
 
     /// Build RGBA from palette indices. Extra indices beyond `w*h` are
@@ -89,7 +96,13 @@ impl Image {
     ) -> Image {
         let pixels = match checked_pixel_count(w, h) {
             Ok(p) => p,
-            Err(_) => return Image { width: w, height: h, rgba: Vec::new() },
+            Err(_) => {
+                return Image {
+                    width: w,
+                    height: h,
+                    rgba: Vec::new(),
+                }
+            }
         };
         let mut rgba = vec![0u8; pixels * 4];
         for (i, &pal_idx) in indices.iter().take(pixels).enumerate() {
@@ -108,7 +121,11 @@ impl Image {
                 rgba[o + 3] = 255;
             }
         }
-        Image { width: w, height: h, rgba }
+        Image {
+            width: w,
+            height: h,
+            rgba,
+        }
     }
 
     fn pixel_offset(&self, x: u32, y: u32) -> Option<usize> {
@@ -119,13 +136,18 @@ impl Image {
             .checked_mul(self.width as usize)?
             .checked_add(x as usize)?
             .checked_mul(4)
-            .filter(|o| o.checked_add(3).map_or(false, |end| end < self.rgba.len()))
+            .filter(|o| o.checked_add(3).is_some_and(|end| end < self.rgba.len()))
     }
 
     /// Pixel at `(x, y)`, or `[0, 0, 0, 0]` when out of bounds.
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
         match self.pixel_offset(x, y) {
-            Some(o) => [self.rgba[o], self.rgba[o + 1], self.rgba[o + 2], self.rgba[o + 3]],
+            Some(o) => [
+                self.rgba[o],
+                self.rgba[o + 1],
+                self.rgba[o + 2],
+                self.rgba[o + 3],
+            ],
             None => [0, 0, 0, 0],
         }
     }
@@ -140,6 +162,18 @@ impl Image {
         }
     }
 
+    /// Save as 8-bit paletted PCX using `palette` (768 bytes, RGB triples).
+    /// Every pixel's RGB must occur in `palette`; alpha is dropped. Missing
+    /// colors and out-of-range dimensions return `InvalidInput` naming the
+    /// PCX 8-bit paletted variant. See [`pcx::save_pcx`].
+    pub fn save_pcx(&self, path: &Path, palette: &[u8; 768]) -> std::io::Result<()> {
+        pcx::save_pcx(path, self, palette)
+    }
+
+    /// Save by extension: png/tga/bmp/ppm as before, plus `pcx` =
+    /// 8-bit paletted PCX with a palette derived from unique RGB colors
+    /// (first-appearance order; >256 colors is an `InvalidInput` error).
+    /// Use [`Image::save_pcx`] to supply an explicit palette.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let ext = path
             .extension()
@@ -151,15 +185,19 @@ impl Image {
             "tga" => tga::save_tga(path, &self.rgba, self.width, self.height),
             "bmp" => bmp::save_bmp(path, &self.rgba, self.width, self.height),
             "ppm" => ppm::save_ppm(path, &self.rgba, self.width, self.height),
-            _ => Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("unsupported save extension: {}", ext),
-            )),
+            "pcx" => pcx::save_pcx_derived(path, self),
+            _ => Err(std::io::Error::other(format!(
+                "unsupported save extension: {}",
+                ext
+            ))),
         }
     }
 }
 
 pub fn load_image(bytes: &[u8], hint_name: &str) -> Result<Image, ImageError> {
+    if bytes.len() >= 4 && &bytes[..4] == b"\x89PNG" {
+        return png::read(bytes);
+    }
     if bytes.len() >= 2 {
         let magic = bytes[0];
         if magic == 0x0A {
@@ -167,8 +205,7 @@ pub fn load_image(bytes: &[u8], hint_name: &str) -> Result<Image, ImageError> {
         }
     }
     let is_tga_hint = hint_name.to_lowercase().ends_with(".tga");
-    let is_tga_footer = bytes.len() >= 18
-        && &bytes[bytes.len() - 18..bytes.len() - 1] == b"TRUEVISION-XFILE";
+    let is_tga_footer = bytes.len() >= 18 && &bytes[bytes.len() - 18..] == b"TRUEVISION-XFILE.\0";
     if is_tga_hint || is_tga_footer {
         return tga::read(bytes);
     }
@@ -192,7 +229,15 @@ pub fn parse_pal(bytes: &[u8]) -> Result<[u8; 768], ImageError> {
 
 pub fn read_pal(path: &Path) -> std::io::Result<[u8; 768]> {
     let data = std::fs::read(path)?;
-    parse_pal(&data).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+    parse_pal(&data)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+}
+
+/// Write a 768-byte palette file (256 RGB triples), inverse of
+/// [`read_pal`]/[`parse_pal`]: `parse_pal` of the written bytes yields
+/// `pal` unchanged.
+pub fn write_pal(path: &Path, pal: &[u8; 768]) -> std::io::Result<()> {
+    std::fs::write(path, pal)
 }
 
 /// Grayscale ramp fallback palette: index `i` maps to RGB `(i, i, i)`.
@@ -207,6 +252,48 @@ pub fn grayscale_palette() -> [u8; 768] {
         pal[i * 3 + 2] = v;
     }
     pal
+}
+
+/// Map RGBA pixels to palette indices by nearest colour.
+///
+/// Policy (mirrors the CLI `shp build` quantizer): alpha `0` maps to
+/// index `0` (transparent); otherwise the nearest palette colour by
+/// Euclidean RGB distance wins, computed with squared distance (same
+/// ordering). An exact RGB match has distance 0, so it wins, and ties
+/// (including duplicate exact colours) go to the lowest index. Index 0
+/// is not excluded from the search. Trailing bytes that do not form a
+/// full RGBA pixel are ignored (`chunks_exact(4)`).
+///
+/// This is deliberately distinct from the PCX writer policy
+/// ([`Image::save_pcx`]): the PCX writer requires an exact palette match
+/// and errors on missing colours, while this helper never errors and
+/// always returns the nearest index.
+pub fn quantize_nearest(rgba: &[u8], palette: &[u8; 768]) -> Vec<u8> {
+    let mut indices = Vec::with_capacity(rgba.len() / 4);
+    for px in rgba.chunks_exact(4) {
+        if px[3] == 0 {
+            indices.push(0);
+            continue;
+        }
+        let (r, g, b) = (px[0] as i32, px[1] as i32, px[2] as i32);
+        let mut best: u8 = 0;
+        let mut best_dist: i32 = i32::MAX;
+        for i in 0..256usize {
+            let dr = r - palette[i * 3] as i32;
+            let dg = g - palette[i * 3 + 1] as i32;
+            let db = b - palette[i * 3 + 2] as i32;
+            let dist = dr * dr + dg * dg + db * db;
+            if dist < best_dist {
+                best_dist = dist;
+                best = i as u8;
+                if dist == 0 {
+                    break;
+                }
+            }
+        }
+        indices.push(best);
+    }
+    indices
 }
 
 #[derive(Debug)]
@@ -254,9 +341,9 @@ mod tests {
     #[test]
     fn test_from_indices() {
         let mut palette = [0u8; 768];
-        palette[1 * 3] = 10;
-        palette[1 * 3 + 1] = 20;
-        palette[1 * 3 + 2] = 30;
+        palette[3] = 10;
+        palette[3 + 1] = 20;
+        palette[3 + 2] = 30;
         let indices = vec![0u8, 1, 1, 0];
         let img = Image::from_indices(2, 2, &indices, &palette, Some(0));
         assert_eq!(img.pixel(0, 0), [0, 0, 0, 0]); // transparent index 0
@@ -318,7 +405,7 @@ mod tests {
         pcx[0] = 0x0A; // magic
         pcx[2] = 1; // RLE encoding
         pcx[3] = 8; // 8 bits per pixel per plane
-        // xmax = width-1, ymax = height-1 (LE)
+                    // xmax = width-1, ymax = height-1 (LE)
         pcx[8] = (width as u16 - 1) as u8;
         pcx[9] = 0;
         pcx[10] = (height as u16 - 1) as u8;
@@ -328,19 +415,15 @@ mod tests {
         pcx[67] = 0;
 
         // RLE: 0xC0|count then value; 4x index 1, then 4x index 7
-        let mut data = Vec::new();
-        data.push(0xC0 | 4); // run of 4
-        data.push(1);
-        data.push(0xC0 | 4);
-        data.push(7);
+        let data = vec![0xC0 | 4, 1, 0xC0 | 4, 7];
         pcx.extend_from_slice(&data);
 
         // Palette trailer: 1 publisher byte + 768 palette bytes
         pcx.push(0x0C);
         let mut pal = [0u8; 768];
-        pal[1 * 3] = 100;
-        pal[1 * 3 + 1] = 110;
-        pal[1 * 3 + 2] = 120;
+        pal[3] = 100;
+        pal[3 + 1] = 110;
+        pal[3 + 2] = 120;
         pal[7 * 3] = 200;
         pal[7 * 3 + 1] = 210;
         pal[7 * 3 + 2] = 220;
@@ -431,8 +514,14 @@ mod tests {
 
     #[test]
     fn huge_dims_error_not_panic() {
-        assert!(matches!(Image::try_new(u32::MAX, u32::MAX), Err(ImageError::Unsupported(_))));
-        assert!(matches!(Image::try_new(5000, 5000), Err(ImageError::Unsupported(_))));
+        assert!(matches!(
+            Image::try_new(u32::MAX, u32::MAX),
+            Err(ImageError::Unsupported(_))
+        ));
+        assert!(matches!(
+            Image::try_new(5000, 5000),
+            Err(ImageError::Unsupported(_))
+        ));
         assert!(matches!(
             Image::from_rgba(u32::MAX, u32::MAX, Vec::new()),
             Err(ImageError::Unsupported(_))
@@ -507,7 +596,10 @@ mod tests {
         bmp[18..22].copy_from_slice(&100000i32.to_le_bytes());
         bmp[22..26].copy_from_slice(&100000i32.to_le_bytes());
         bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
-        assert!(matches!(bmp::read_bmp(&bmp), Err(ImageError::Unsupported(_))));
+        assert!(matches!(
+            bmp::read_bmp(&bmp),
+            Err(ImageError::Unsupported(_))
+        ));
     }
 
     #[test]
@@ -523,5 +615,97 @@ mod tests {
                 assert!(pal[i * 3] > pal[(i - 1) * 3]);
             }
         }
+    }
+
+    #[test]
+    fn test_pcx_save_roundtrip() {
+        let img = test_image();
+        let dir = std::env::temp_dir();
+        let path = dir.join("cnc_test_pcx_save.pcx");
+        img.save(&path).expect("save pcx via extension");
+        let bytes = std::fs::read(&path).expect("read pcx");
+        std::fs::remove_file(&path).ok();
+        let (loaded, pal_opt) = pcx::decode(&bytes).expect("decode pcx");
+        assert!(pal_opt.is_some());
+        assert_eq!(loaded.width, 4);
+        assert_eq!(loaded.height, 2);
+        assert_eq!(loaded.pixel(0, 0)[0..3], [255, 0, 0]);
+        assert_eq!(loaded.pixel(1, 0)[0..3], [0, 255, 0]);
+        assert_eq!(loaded.pixel(2, 0)[0..3], [0, 0, 255]);
+        assert_eq!(loaded.pixel(3, 0)[0..3], [255, 255, 255]);
+    }
+
+    #[test]
+    fn test_pcx_save_too_many_colors_errors() {
+        let mut img = Image::new(17, 16);
+        for i in 0..272u32 {
+            img.set_pixel(i % 17, i / 17, [i as u8, (i >> 8) as u8, 7, 255]);
+        }
+        let path = std::env::temp_dir().join("cnc_test_pcx_save_too_many.pcx");
+        std::fs::remove_file(&path).ok();
+        let err = img.save(&path).expect_err(">256 colors must error");
+        assert!(err.to_string().contains("PCX 8-bit paletted"), "{err}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_write_pal_roundtrip() {
+        let mut pal = [0u8; 768];
+        for (i, v) in pal.iter_mut().enumerate() {
+            *v = (i % 251) as u8;
+        }
+        let path = std::env::temp_dir().join("cnc_test_write_pal.pal");
+        write_pal(&path, &pal).expect("write pal");
+        let bytes = std::fs::read(&path).expect("read pal bytes");
+        assert_eq!(bytes.len(), 768);
+        assert_eq!(parse_pal(&bytes).expect("parse pal"), pal);
+        assert_eq!(read_pal(&path).expect("read_pal"), pal);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_load_image_tga_footer_no_hint() {
+        let mut tga = Vec::new();
+        let mut header = [0u8; 18];
+        header[2] = 10;
+        header[12] = 2;
+        header[14] = 1;
+        header[16] = 24;
+        tga.extend_from_slice(&header);
+        tga.push(0x01);
+        tga.extend_from_slice(&[0, 0, 255]);
+        tga.extend_from_slice(&[0, 255, 0]);
+        tga.extend_from_slice(b"TRUEVISION-XFILE.\0");
+        let img = load_image(&tga, "x.bin").expect("load tga via footer");
+        assert_eq!(img.width, 2);
+        assert_eq!(img.height, 1);
+        assert_eq!(img.pixel(0, 0), [255, 0, 0, 255]);
+        assert_eq!(img.pixel(1, 0), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn quantize_nearest_exact_nearest_alpha_tie() {
+        let mut pal = [0u8; 768];
+        // index 0: black (0,0,0); index 1: red (255,0,0); index 2: dark red (100,0,0)
+        pal[3] = 255;
+        pal[6] = 100;
+        // index 3 duplicates index 1 exactly (tie -> lowest index wins)
+        pal[9] = 255;
+        // index 4: (10,0,0) and index 5: (20,0,0) for equidistant tie below
+        pal[12] = 10;
+        pal[15] = 20;
+        let rgba = [
+            255, 0, 0, 255, // exact match -> 1 (not duplicate 3)
+            90, 0, 0, 255, // nearest -> 2 (dist 100 vs 10000 to idx4)
+            255, 0, 0, 0, // alpha 0 -> 0 despite exact red
+            15, 0, 0, 255, // equidistant to idx4/idx5 (25 each) -> 4
+            0, 0, 0, 255, // exact black -> 0
+        ];
+        assert_eq!(quantize_nearest(&rgba, &pal), vec![1, 2, 0, 4, 0]);
+        // Trailing partial pixel ignored.
+        let mut with_tail = rgba.to_vec();
+        with_tail.extend_from_slice(&[1, 2]);
+        assert_eq!(quantize_nearest(&with_tail, &pal).len(), 5);
+        assert!(quantize_nearest(&[], &pal).is_empty());
     }
 }

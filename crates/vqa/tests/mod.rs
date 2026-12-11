@@ -48,11 +48,7 @@ fn form(chunks: &[Vec<u8>]) -> Vec<u8> {
 fn vqa_v1_decodes_frame_palette_and_fps() {
     let frame = chunk(b"VPTZ", &[0x82, 0x00, 0x00, 0x80]); // 2 raw bytes, EOF
     let pal = vec![0u8; 768];
-    let bytes = form(&[
-        chunk(b"VQHD", &vqhd(1, false)),
-        chunk(b"PALT", &pal),
-        frame,
-    ]);
+    let bytes = form(&[chunk(b"VQHD", &vqhd(1, false)), chunk(b"PALT", &pal), frame]);
     let vqa = decode_vqa(&bytes).expect("valid v1 VQA");
     let anim = &vqa.animation;
     assert_eq!((anim.width, anim.height), (4, 4));
@@ -67,11 +63,7 @@ fn vqa_v1_decodes_frame_palette_and_fps() {
 fn vqa_snd2_yields_audio_samples() {
     let frame = chunk(b"VPTZ", &[0x82, 0x00, 0x00, 0x80]);
     let snd2 = chunk(b"SND2", &[0x00, 0x11, 0x22, 0x33]);
-    let bytes = form(&[
-        chunk(b"VQHD", &vqhd(1, true)),
-        frame,
-        snd2,
-    ]);
+    let bytes = form(&[chunk(b"VQHD", &vqhd(1, true)), frame, snd2]);
     let vqa = decode_vqa(&bytes).expect("valid VQA with audio");
     let audio = vqa.audio.expect("SND2 decoded");
     assert_eq!(audio.sample_rate, 22050);

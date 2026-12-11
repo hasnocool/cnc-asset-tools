@@ -1,0 +1,17 @@
+[package]
+name = "cnc-convert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Standalone batch converter: recursively convert AUD/SHP/VQA/WSA/PCX/TGA/BMP/MIX trees"
+
+[[bin]]
+name = "cncconvert"
+path = "src/main.rs"
+
+[dependencies]
+cnc-batch = { path = "../batch" }
+
+[dev-dependencies]
+cnc-aud = { path = "../aud" }

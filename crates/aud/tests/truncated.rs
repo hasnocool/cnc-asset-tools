@@ -1,6 +1,6 @@
 //! Truncated-header smoke: short inputs error, never panic.
 
-use cnc_aud::{Audio, AudError};
+use cnc_aud::{AudError, Audio};
 
 fn minimal_aud() -> Vec<u8> {
     // PCM codec 0, mono 16-bit, one chunk with two samples (1, 2).
@@ -28,7 +28,10 @@ fn aud_every_prefix_never_panics() {
         let _ = Audio::decode(&full[..len]);
     }
     for len in 0..12 {
-        assert!(matches!(Audio::decode(&full[..len]), Err(AudError::Truncated)), "prefix {len}");
+        assert!(
+            matches!(Audio::decode(&full[..len]), Err(AudError::Truncated)),
+            "prefix {len}"
+        );
     }
     // Header intact but chunk truncated.
     assert!(Audio::decode(&full[..16]).is_err());

@@ -38,7 +38,10 @@ fn tileset_every_prefix_never_panics() {
         let _ = looks_like(&full[..len]);
     }
     for len in 0..32 {
-        assert!(matches!(decode(&full[..len]), Err(TilesetError::Truncated)), "prefix {len}");
+        assert!(
+            matches!(decode(&full[..len]), Err(TilesetError::Truncated)),
+            "prefix {len}"
+        );
     }
     for len in 0..full.len() {
         assert!(decode(&full[..len]).is_err(), "prefix {len}");

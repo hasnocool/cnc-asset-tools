@@ -18,3 +18,7 @@ cnc-mix = { path = "../mix" }
 cnc-aud = { path = "../aud" }
 cnc-vqa = { path = "../vqa" }
 cnc-deps = { path = "../deps" }
+cnc-map = { path = "../map" }
+cnc-fnt = { path = "../fnt" }
+cnc-batch = { path = "../batch" }
+cnc-meg = { path = "../meg" }

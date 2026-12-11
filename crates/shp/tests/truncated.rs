@@ -33,6 +33,9 @@ fn shp_every_prefix_never_panics() {
     }
     // Header (14) + entry table (3*8) truncation is rejected.
     for len in 0..14 + 24 {
-        assert!(matches!(decode(&full[..len]), Err(ShpError::Truncated)), "prefix {len}");
+        assert!(
+            matches!(decode(&full[..len]), Err(ShpError::Truncated)),
+            "prefix {len}"
+        );
     }
 }

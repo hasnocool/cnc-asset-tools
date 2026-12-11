@@ -34,9 +34,9 @@ const MAX_VECTORS: usize = 0x10000;
 pub const MAX_TOTAL_PIXELS: u64 = 268_435_456;
 
 fn check_total_budget(frames: usize, pixels: usize) -> Result<(), VqaError> {
-    let total = (frames as u64).checked_mul(pixels as u64).ok_or_else(|| {
-        VqaError::Unsupported("total decoded pixels overflow".into())
-    })?;
+    let total = (frames as u64)
+        .checked_mul(pixels as u64)
+        .ok_or_else(|| VqaError::Unsupported("total decoded pixels overflow".into()))?;
     if total > MAX_TOTAL_PIXELS {
         return Err(VqaError::Unsupported(format!(
             "total decoded {total} pixels exceeds {MAX_TOTAL_PIXELS}"
@@ -55,6 +55,15 @@ fn add_frame_pixels(total: u64, frame_pixels: usize) -> Result<u64, VqaError> {
         )));
     }
     Ok(next)
+}
+
+fn check_vqa_frame_count(count: usize) -> Result<(), VqaError> {
+    if count > u16::MAX as usize {
+        return Err(VqaError::Unsupported(format!(
+            "encode_vqa: frame count {count} exceeds u16 header field"
+        )));
+    }
+    Ok(())
 }
 const FORMAT80_STEP_LIMIT: usize = 1 << 22;
 
@@ -133,7 +142,6 @@ struct VqaState {
     version: u16,
     width: usize,
     height: usize,
-    vec_w: usize,
     vec_h: usize,
     partial_count: i32,
     countdown: i32,
@@ -160,7 +168,11 @@ impl VqaState {
         let height = u16::from_le_bytes([header[8], header[9]]) as usize;
         let vec_w = header[10] as usize;
         let vec_h = header[11] as usize;
-        if width.checked_mul(height).map(|p| p > 16_000_000).unwrap_or(true) {
+        if width
+            .checked_mul(height)
+            .map(|p| p > 16_000_000)
+            .unwrap_or(true)
+        {
             return Err(VqaError::Unsupported(format!(
                 "frame {width}x{height} exceeds 16M pixels"
             )));
@@ -192,16 +204,12 @@ impl VqaState {
             version,
             width,
             height,
-            vec_w,
             vec_h,
             partial_count,
             countdown: partial_count,
             codebook,
             next_codebook: Vec::new(),
-            decode_buffer: vec![
-                0u8;
-                (width / vec_w) * (height / vec_h) * 2
-            ],
+            decode_buffer: vec![0u8; (width / vec_w) * (height / vec_h) * 2],
             palette: None,
             fps,
             total_pixels: 0,
@@ -307,7 +315,10 @@ impl VqaState {
         for y in (0..self.height).step_by(self.vec_h) {
             for x in (0..self.width).step_by(4) {
                 let (lo, hi) = if self.version == 1 {
-                    let lo = *self.decode_buffer.get(block * 2).ok_or(VqaError::Truncated)?;
+                    let lo = *self
+                        .decode_buffer
+                        .get(block * 2)
+                        .ok_or(VqaError::Truncated)?;
                     let hi = *self
                         .decode_buffer
                         .get(block * 2 + 1)
@@ -394,7 +405,7 @@ pub fn decode_vqa(bytes: &[u8]) -> Result<Vqa, VqaError> {
             }
             b"VPTZ" | b"VPTR" | b"VPRZ" => {
                 pending.push((tag, data));
-                let refs: Vec<(&[u8; 4], &[u8])> = pending.iter().copied().collect();
+                let refs: Vec<(&[u8; 4], &[u8])> = pending.to_vec();
                 state.process_group(&refs, &mut frames, &mut frame_palettes)?;
                 pending.clear();
             }
@@ -427,10 +438,151 @@ pub fn decode_vqa(bytes: &[u8]) -> Result<Vqa, VqaError> {
     Ok(Vqa { animation, audio })
 }
 
-fn build_audio(
-    chunks: &[(u8, &[u8])],
-    header: &[u8],
-) -> Result<Option<VqaAudio>, VqaError> {
+/// Encode `anim` as a minimal raw VQA v2 file accepted by [`decode_vqa`].
+///
+/// Layout: `FORM`/`WVQA` container, `VQHD` (version 2, 4x4 vectors),
+/// `FINF`, `PALT`, then per frame `CPL0` (raw 6-bit palette), `CBF0`
+/// (full codebook: unique 4x4 blocks in first-appearance order, zero
+/// padded to [`MAX_VECTORS`] vectors), and `VPTR` (raw split lo/hi
+/// vector indices). No audio chunks are emitted, so the decoded audio
+/// is `None`. This is a minimal raw encoder with no codebook
+/// optimisation and no Format80 compression; game playback is
+/// unverified.
+///
+/// Palette truncation: `anim.palette` is 8-bit per channel, but VQA
+/// stores 6-bit palette entries, so [`palette_to_6bit`] drops the low
+/// 2 bits of every channel (`b >> 2`). Decoding expands back to 8-bit
+/// by `<< 2`, so a round-trip loses the low 2 bits of each channel;
+/// callers needing exact 8-bit palette fidelity must account for this.
+pub fn encode_vqa(anim: &Animation) -> Result<Vec<u8>, VqaError> {
+    if anim.frames.is_empty() {
+        return Err(VqaError::Unsupported("encode_vqa: no frames".into()));
+    }
+    let width = anim.width;
+    let height = anim.height;
+    if width == 0 || height == 0 {
+        return Err(VqaError::Unsupported(format!(
+            "encode_vqa: frame dimensions {width}x{height} must be non-zero"
+        )));
+    }
+    if width % 4 != 0 {
+        return Err(VqaError::Unsupported(format!(
+            "encode_vqa: width {width} must be a multiple of 4"
+        )));
+    }
+    if height % 4 != 0 {
+        return Err(VqaError::Unsupported(format!(
+            "encode_vqa: height {height} must be a multiple of 4"
+        )));
+    }
+    if width > u16::MAX as u32 || height > u16::MAX as u32 {
+        return Err(VqaError::Unsupported(format!(
+            "encode_vqa: frame dimensions {width}x{height} exceed u16 header fields"
+        )));
+    }
+    check_vqa_frame_count(anim.frames.len())?;
+    let palette = anim.palette.ok_or_else(|| {
+        VqaError::Unsupported("encode_vqa: palette is required (anim.palette is None)".into())
+    })?;
+    let expected = (width * height) as usize;
+    for (i, frame) in anim.frames.iter().enumerate() {
+        if frame.len() != expected {
+            return Err(VqaError::Unsupported(format!(
+                "encode_vqa: frame {i} length {} does not equal width*height {expected}",
+                frame.len()
+            )));
+        }
+    }
+    check_total_budget(anim.frames.len(), expected)?;
+    let w = width as usize;
+    let h = height as usize;
+    let blocks_x = w / 4;
+    let blocks_y = h / 4;
+    let n_blocks = blocks_x * blocks_y;
+    let palette6 = palette_to_6bit(&palette);
+    let fps_byte: u8 = if anim.fps.is_finite() && (1.0..=30.0).contains(&anim.fps) {
+        (anim.fps.round() as u8).clamp(1, 30)
+    } else {
+        15
+    };
+    let mut header = vec![0u8; 42];
+    header[0..2].copy_from_slice(&2u16.to_le_bytes());
+    header[4..6].copy_from_slice(&(anim.frames.len() as u16).to_le_bytes());
+    header[6..8].copy_from_slice(&(width as u16).to_le_bytes());
+    header[8..10].copy_from_slice(&(height as u16).to_le_bytes());
+    header[10] = 4;
+    header[11] = 4;
+    header[12] = fps_byte;
+    header[13] = 1;
+    let mut body: Vec<u8> = Vec::new();
+    write_iff_chunk(&mut body, b"VQHD", &header);
+    write_iff_chunk(&mut body, b"FINF", &[]);
+    write_iff_chunk(&mut body, b"PALT", &palette6);
+    // Allocate the full codebook buffer once and reuse it for every
+    // frame; only the previous frame's used range is re-zeroed below.
+    let mut codebook = vec![0u8; MAX_VECTORS * 16];
+    let mut prev_unique_len = 0usize;
+    for (fi, frame) in anim.frames.iter().enumerate() {
+        let mut unique: Vec<[u8; 16]> = Vec::new();
+        let mut indices: Vec<u16> = Vec::with_capacity(n_blocks);
+        for by in 0..blocks_y {
+            for bx in 0..blocks_x {
+                let mut block = [0u8; 16];
+                for row in 0..4 {
+                    let src = (by * 4 + row) * w + bx * 4;
+                    block[row * 4..row * 4 + 4].copy_from_slice(&frame[src..src + 4]);
+                }
+                let idx = match unique.iter().position(|b| *b == block) {
+                    Some(p) => p,
+                    None => {
+                        if unique.len() >= MAX_VECTORS {
+                            return Err(VqaError::Unsupported(format!(
+                                "encode_vqa: frame {fi} has more than {MAX_VECTORS} unique 4x4 blocks"
+                            )));
+                        }
+                        unique.push(block);
+                        unique.len() - 1
+                    }
+                };
+                indices.push(idx as u16);
+            }
+        }
+        codebook[..prev_unique_len * 16].fill(0);
+        for (i, block) in unique.iter().enumerate() {
+            codebook[i * 16..i * 16 + 16].copy_from_slice(block);
+        }
+        prev_unique_len = unique.len();
+        let mut vptr = vec![0u8; n_blocks * 2];
+        for (i, &idx) in indices.iter().enumerate() {
+            vptr[i] = (idx & 0xFF) as u8;
+            vptr[n_blocks + i] = (idx >> 8) as u8;
+        }
+        write_iff_chunk(&mut body, b"CPL0", &palette6);
+        write_iff_chunk(&mut body, b"CBF0", &codebook);
+        write_iff_chunk(&mut body, b"VPTR", &vptr);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(body.len() + 12);
+    out.extend_from_slice(b"FORM");
+    out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+    out.extend_from_slice(b"WVQA");
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+fn write_iff_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(tag);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    if payload.len() % 2 == 1 {
+        out.push(0);
+    }
+}
+
+fn palette_to_6bit(palette: &[u8; 768]) -> Vec<u8> {
+    palette.iter().map(|b| b >> 2).collect()
+}
+
+fn build_audio(chunks: &[(u8, &[u8])], header: &[u8]) -> Result<Option<VqaAudio>, VqaError> {
     if chunks.is_empty() {
         return Ok(None);
     }
@@ -468,14 +620,17 @@ fn build_audio(
     }
     Ok(Some(VqaAudio {
         sample_rate,
-        channels: channels as u8,
+        channels,
         samples,
     }))
 }
 
 /// Walk an IFF-style chunk list. Handles the optional `FORM`/`WVQA`
 /// container; chunk sizes are big-endian and odd payloads are padded.
-fn collect_chunks(bytes: &[u8]) -> Result<(Vec<(&[u8; 4], &[u8])>, usize), VqaError> {
+/// `(tag, payload)` chunk list plus bytes consumed.
+type ChunkList<'a> = Vec<(&'a [u8; 4], &'a [u8])>;
+
+fn collect_chunks(bytes: &[u8]) -> Result<(ChunkList<'_>, usize), VqaError> {
     let (mut pos, limit) = if bytes.len() >= 12 && &bytes[0..4] == b"FORM" {
         if &bytes[8..12] != b"WVQA" {
             return Err(VqaError::BadMagic);
@@ -641,12 +796,9 @@ pub fn decode_wsa(bytes: &[u8]) -> Result<Animation, VqaError> {
     let mut offsets = Vec::with_capacity(n_offsets);
     for i in 0..n_offsets {
         let o = table + i * 4;
-        offsets.push(u32::from_le_bytes([
-            bytes[o],
-            bytes[o + 1],
-            bytes[o + 2],
-            bytes[o + 3],
-        ]) as usize);
+        offsets.push(
+            u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]) as usize,
+        );
     }
     let mut palette = None;
     let mut palette_offset = 0usize;
@@ -690,6 +842,131 @@ pub fn decode_wsa(bytes: &[u8]) -> Result<Animation, VqaError> {
         palette,
         frame_palettes: vec![palette; frames],
     })
+}
+
+/// Encode `anim` as a minimal WSA file accepted by [`decode_wsa`].
+///
+/// Header, `frames + 2` offsets, and an optional 768-byte 6-bit palette
+/// (flag `0x01`, present when `anim.palette` is `Some`) precede the frame
+/// data. Frame 0 is the XOR delta against a cleared buffer; each later
+/// frame is the XOR delta against the previous frame. Delta streams use
+/// literal/skip Format 40 commands (see `xor_delta`) and are LCW-compressed
+/// with [`cnc_lcw_decode::compress`] (literal-only). This is a minimal raw
+/// encoder with no compression optimisation; game playback is unverified.
+pub fn encode_wsa(anim: &Animation) -> Result<Vec<u8>, VqaError> {
+    if anim.frames.is_empty() {
+        return Err(VqaError::Unsupported("encode_wsa: no frames".into()));
+    }
+    let width = anim.width;
+    let height = anim.height;
+    if width == 0 || height == 0 {
+        return Err(VqaError::Unsupported(format!(
+            "encode_wsa: frame dimensions {width}x{height} must be non-zero"
+        )));
+    }
+    if width > u16::MAX as u32 || height > u16::MAX as u32 {
+        return Err(VqaError::Unsupported(format!(
+            "encode_wsa: frame dimensions {width}x{height} exceed u16 header fields"
+        )));
+    }
+    if anim.frames.len() > u16::MAX as usize {
+        return Err(VqaError::Unsupported(format!(
+            "encode_wsa: frame count {} exceeds u16 header field",
+            anim.frames.len()
+        )));
+    }
+    let expected = (width * height) as usize;
+    for (i, frame) in anim.frames.iter().enumerate() {
+        if frame.len() != expected {
+            return Err(VqaError::Unsupported(format!(
+                "encode_wsa: frame {i} length {} does not equal width*height {expected}",
+                frame.len()
+            )));
+        }
+    }
+    check_total_budget(anim.frames.len(), expected)?;
+    let mut compressed_frames: Vec<Vec<u8>> = Vec::with_capacity(anim.frames.len());
+    let mut prev = vec![0u8; expected];
+    for frame in &anim.frames {
+        let diff: Vec<u8> = frame.iter().zip(prev.iter()).map(|(a, b)| a ^ b).collect();
+        let delta = encode_xor_delta(&diff);
+        let mut compressed = Vec::new();
+        cnc_lcw_decode::compress(&delta, &mut compressed)
+            .map_err(|e| VqaError::Unsupported(format!("encode_wsa: LCW compress failed: {e}")))?;
+        compressed_frames.push(compressed);
+        prev.copy_from_slice(frame);
+    }
+    let n_offsets = anim.frames.len() + 2;
+    let palette_bytes: Vec<u8> = match &anim.palette {
+        Some(p) => palette_to_6bit(p),
+        None => Vec::new(),
+    };
+    let flags: u16 = if anim.palette.is_some() { 0x01 } else { 0 };
+    let mut offsets: Vec<u32> = Vec::with_capacity(n_offsets);
+    // Decoder adds only the palette size to offsets, so offsets are
+    // absolute from file start minus palette: first frame offset is the
+    // header+offset-table size.
+    let mut cursor: u64 = (14 + n_offsets * 4) as u64;
+    for cf in &compressed_frames {
+        offsets.push(cursor as u32);
+        cursor += cf.len() as u64;
+        if cursor > u32::MAX as u64 {
+            return Err(VqaError::Unsupported(
+                "encode_wsa: encoded data exceeds u32 offsets".into(),
+            ));
+        }
+    }
+    offsets.push(cursor as u32);
+    offsets.push(cursor as u32);
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&(anim.frames.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(width as u16).to_le_bytes());
+    out.extend_from_slice(&(height as u16).to_le_bytes());
+    let delta_size = expected.min(u16::MAX as usize) as u16;
+    out.extend_from_slice(&delta_size.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    for off in &offsets {
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    out.extend_from_slice(&palette_bytes);
+    for cf in &compressed_frames {
+        out.extend_from_slice(cf);
+    }
+    Ok(out)
+}
+
+/// Encode an XOR diff stream with literal runs and short skips, terminated
+/// by the `0x80, 0, 0` end marker understood by `xor_delta`.
+fn encode_xor_delta(diff: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < diff.len() {
+        if diff[i] == 0 {
+            let start = i;
+            while i < diff.len() && diff[i] == 0 {
+                i += 1;
+            }
+            let mut remaining = i - start;
+            while remaining > 0 {
+                let chunk = remaining.min(127);
+                out.push(0x80 | chunk as u8);
+                remaining -= chunk;
+            }
+        } else {
+            let start = i;
+            while i < diff.len() && diff[i] != 0 {
+                i += 1;
+            }
+            for chunk in diff[start..i].chunks(127) {
+                out.push(chunk.len() as u8);
+                out.extend_from_slice(chunk);
+            }
+        }
+    }
+    out.extend_from_slice(&[0x80, 0, 0]);
+    out
 }
 
 /// Apply Westwood XOR-delta commands (Format 40) to `dest`.
@@ -807,9 +1084,151 @@ mod tests {
         bytes[0..2].copy_from_slice(&frames.to_le_bytes());
         bytes[6..8].copy_from_slice(&4000u16.to_le_bytes());
         bytes[8..10].copy_from_slice(&4000u16.to_le_bytes());
+        assert!(matches!(decode_wsa(&bytes), Err(VqaError::Unsupported(_))));
+    }
+
+    fn synthetic_palette() -> [u8; 768] {
+        // Values expanded from 6-bit so they survive the 6-bit round-trip.
+        let mut pal = [0u8; 768];
+        for (i, b) in pal.iter_mut().enumerate() {
+            let v6 = ((i * 37 + 11) % 64) as u8;
+            *b = (v6 << 2) | ((v6 << 2) >> 6);
+        }
+        pal
+    }
+
+    fn synthetic_frame(w: usize, h: usize, seed: u8) -> Vec<u8> {
+        (0..w * h)
+            .map(|i| {
+                let x = i % w;
+                let y = i / w;
+                seed.wrapping_add((x / 4) as u8 * 17)
+                    .wrapping_add((y / 4) as u8 * 29)
+                    .wrapping_add(((x % 4) + (y % 4) * 4) as u8)
+            })
+            .collect()
+    }
+
+    fn synthetic_anim(w: u32, h: u32, seeds: &[u8]) -> Animation {
+        Animation {
+            width: w,
+            height: h,
+            fps: 15.0,
+            frames: seeds
+                .iter()
+                .map(|&s| synthetic_frame(w as usize, h as usize, s))
+                .collect(),
+            palette: Some(synthetic_palette()),
+            frame_palettes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn vqa_round_trip_8x8_and_16x16() {
+        for (w, h) in [(8u32, 8u32), (16, 16)] {
+            let anim = synthetic_anim(w, h, &[3, 90, 3]);
+            let encoded = encode_vqa(&anim).unwrap();
+            let decoded = decode_vqa(&encoded).unwrap();
+            assert!(decoded.audio.is_none());
+            assert_eq!(decoded.animation.width, w);
+            assert_eq!(decoded.animation.height, h);
+            assert_eq!(decoded.animation.frames, anim.frames);
+            assert_eq!(decoded.animation.palette, anim.palette);
+        }
+    }
+
+    #[test]
+    fn vqa_single_frame_round_trip() {
+        let anim = synthetic_anim(8, 8, &[42]);
+        let decoded = decode_vqa(&encode_vqa(&anim).unwrap()).unwrap();
+        assert_eq!(decoded.animation.frames, anim.frames);
+        assert_eq!(decoded.animation.palette, anim.palette);
+    }
+
+    #[test]
+    fn wsa_round_trip_8x8_and_16x16() {
+        for (w, h) in [(8u32, 8u32), (16, 16)] {
+            let anim = synthetic_anim(w, h, &[3, 90, 200]);
+            let decoded = decode_wsa(&encode_wsa(&anim).unwrap()).unwrap();
+            assert_eq!(decoded.frames, anim.frames);
+            assert_eq!(decoded.palette, anim.palette);
+        }
+    }
+
+    #[test]
+    fn wsa_single_and_identical_consecutive_frames() {
+        let single = synthetic_anim(8, 8, &[7]);
+        let decoded = decode_wsa(&encode_wsa(&single).unwrap()).unwrap();
+        assert_eq!(decoded.frames, single.frames);
+        let mut dup = synthetic_anim(16, 16, &[7]);
+        dup.frames.push(dup.frames[0].clone());
+        dup.frames.push(dup.frames[0].clone());
+        let decoded = decode_wsa(&encode_wsa(&dup).unwrap()).unwrap();
+        assert_eq!(decoded.frames, dup.frames);
+    }
+
+    #[test]
+    fn wsa_without_palette_round_trip() {
+        let mut anim = synthetic_anim(8, 8, &[1, 2]);
+        anim.palette = None;
+        let decoded = decode_wsa(&encode_wsa(&anim).unwrap()).unwrap();
+        assert_eq!(decoded.frames, anim.frames);
+        assert_eq!(decoded.palette, None);
+    }
+
+    #[test]
+    fn encode_rejects_empty_frames() {
+        let mut anim = synthetic_anim(8, 8, &[1]);
+        anim.frames.clear();
         assert!(matches!(
-            decode_wsa(&bytes),
-            Err(VqaError::Unsupported(_))
+            encode_vqa(&anim),
+            Err(VqaError::Unsupported(m)) if m.contains("no frames")
+        ));
+        assert!(matches!(
+            encode_wsa(&anim),
+            Err(VqaError::Unsupported(m)) if m.contains("no frames")
+        ));
+    }
+
+    #[test]
+    fn encode_vqa_frame_count_helper_bounds() {
+        assert!(check_vqa_frame_count(1).is_ok());
+        assert!(check_vqa_frame_count(u16::MAX as usize).is_ok());
+        assert!(matches!(
+            check_vqa_frame_count(u16::MAX as usize + 1),
+            Err(VqaError::Unsupported(m)) if m.contains("65536") && m.contains("u16")
+        ));
+    }
+
+    #[test]
+    fn encode_vqa_rejects_bad_dims_palette_and_frame_len() {
+        let mut anim = synthetic_anim(8, 8, &[1]);
+        anim.width = 6;
+        assert!(matches!(
+            encode_vqa(&anim),
+            Err(VqaError::Unsupported(m)) if m.contains("width 6") && m.contains("multiple of 4")
+        ));
+        let mut anim = synthetic_anim(8, 8, &[1]);
+        anim.height = 10;
+        assert!(matches!(
+            encode_vqa(&anim),
+            Err(VqaError::Unsupported(m)) if m.contains("height 10") && m.contains("multiple of 4")
+        ));
+        let mut anim = synthetic_anim(8, 8, &[1]);
+        anim.palette = None;
+        assert!(matches!(
+            encode_vqa(&anim),
+            Err(VqaError::Unsupported(m)) if m.contains("palette")
+        ));
+        let mut anim = synthetic_anim(8, 8, &[1]);
+        anim.frames[0].pop();
+        assert!(matches!(
+            encode_vqa(&anim),
+            Err(VqaError::Unsupported(m)) if m.contains("frame 0")
+        ));
+        assert!(matches!(
+            encode_wsa(&anim),
+            Err(VqaError::Unsupported(m)) if m.contains("frame 0")
         ));
     }
 }

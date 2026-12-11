@@ -1,0 +1,10 @@
+[package]
+name = "cnc-map"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Westwood C&C (TD) and Red Alert loose INI/BIN scenario map parser"
+
+[dependencies]
+cnc-lcw-decode = { path = "../lcw" }
