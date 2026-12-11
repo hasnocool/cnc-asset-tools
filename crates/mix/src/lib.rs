@@ -397,13 +397,17 @@ pub fn discover_install() -> Option<PathBuf> {
     let home = std::env::var("HOME").ok()?;
     let vdf = PathBuf::from(home).join(".steam/steam/steamapps/libraryfolders.vdf");
     let content = std::fs::read_to_string(&vdf).ok()?;
+    find_install_in_vdf(&content)
+}
 
-    // VDF shape: `"path" "<library dir>"` rows; the CnCRemastered install
+fn find_install_in_vdf(content: &str) -> Option<PathBuf> {
+    // VDF shape: pair rows naming library dirs; the CnCRemastered install
     // lives inside one of the library dirs. Prefer the row that names it
-    // directly, else a `"path"` row whose dir contains the game subtree.
+    // directly, else a path row whose dir contains the game subtree.
+    // Non-pair lines (libraryfolders header, braces) are skipped.
     for line in content.lines() {
         let trimmed = line.trim();
-        let (key, val) = split_vdf_pair(trimmed)?;
+        let Some((key, val)) = split_vdf_pair(trimmed) else { continue };
         if key == "path" {
             let candidate = PathBuf::from(val);
             let direct = candidate.join("CnCRemastered");
@@ -654,5 +658,15 @@ mod tests {
         data[3] = 0;
         let result = MixArchive::from_bytes(data, PathBuf::from("tail.mix"));
         assert!(matches!(result, Err(MixError::UnknownIndexFormat)));
+    }
+
+    #[test]
+    fn vdf_scan_skips_non_pair_lines() {
+        let dir = std::env::temp_dir().join("cnc-mix-tests/vdf-library");
+        let game = dir.join("CnCRemastered");
+        std::fs::create_dir_all(&game).unwrap();
+        let vdf = format!("\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\"{}\"\n\t}}\n}}\n", dir.display());
+        assert_eq!(find_install_in_vdf(&vdf), Some(game));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

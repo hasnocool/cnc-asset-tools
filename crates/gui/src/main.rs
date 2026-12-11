@@ -16,14 +16,14 @@ use std::time::{Duration, Instant};
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, StartCause, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey, PhysicalKey, KeyCode};
 use winit::window::{Window, WindowId};
 
 use content::{AssetKind, Content, ListEntry, LoadError};
 use render::{
-    draw_list, draw_preview, draw_status, fit_size, Canvas, Layout, COLOR_TEXT, COLOR_WARN,
+    draw_list, draw_preview, draw_status, fit_size, Canvas, Layout, ROW_H, COLOR_TEXT, COLOR_WARN,
 };
 
 const SHAPE_FPS: f64 = 10.0;
@@ -311,6 +311,56 @@ impl Viewer {
         self.list_offset = self.list_offset.min(max_off);
     }
 
+    /// Handle a left click at window coordinates. Clicking a list row
+    /// selects it; clicking the already-selected row (or double-clicking
+    /// a row) previews it. Clicking the preview panel toggles play/pause
+    /// via [`Viewer::toggle_play`]. Returns true if the click hit either
+    /// panel. `last_click` tracks the previous row click for double-click
+    /// detection.
+    pub fn click_at(
+        &mut self,
+        layout: &Layout,
+        x: f64,
+        y: f64,
+        now: Instant,
+        last_click: &mut Option<(Instant, usize)>,
+    ) -> bool {
+        if let Some(idx) = list_row_at(layout, self.list_offset, x, y, self.entries.len()) {
+            let already_selected = idx == self.selected;
+            let double = is_double_click(*last_click, now, idx);
+            self.selected = idx;
+            *last_click = Some((now, idx));
+            if already_selected || double {
+                self.preview_selected();
+            }
+            true
+        } else if in_preview(layout, x, y) {
+            *last_click = None;
+            self.toggle_play();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handle mouse wheel. Choice: wheel always scrolls the asset list
+    /// selection when a list is showing, regardless of cursor position.
+    /// With no list (single asset open), wheel steps frames instead and
+    /// stops playback, mirroring `,`/`.` keys. `accum` carries fractional
+    /// notches between events (high-resolution wheels/trackpads).
+    pub fn on_wheel(&mut self, delta: MouseScrollDelta, accum: &mut f64) {
+        let steps = wheel_selection_steps(accum, delta);
+        if steps == 0 {
+            return;
+        }
+        if !self.entries.is_empty() {
+            self.move_selection(steps);
+        } else {
+            self.next_tick = None;
+            self.advance_frame(steps.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+        }
+    }
+
     /// Save the current preview as PNG to the cwd.
     pub fn save_png(&mut self) {
         let content = match &self.content {
@@ -378,10 +428,65 @@ impl Viewer {
             format!("  |  {} items", self.entries.len())
         };
         format!(
-            "q quit  Esc close  s save PNG  Up/Dn/PgUp/PgDn/Home/End navigate  Enter preview  </> frame  Space play{}",
+            "q quit  Esc close  s save PNG  Up/Dn/click/wheel navigate  Enter/dbl-click preview  </> frame  Space/click-preview play{}",
             counts
         )
     }
+}
+
+/// Map a click at (`x`, `y`) to a list entry index, mirroring `draw_list`:
+/// row `vi` occupies y in `[list_y + 2 + vi*ROW_H, +ROW_H)`. Returns `None`
+/// outside the list panel, above/below the visible rows, or past the last
+/// entry.
+fn list_row_at(layout: &Layout, offset: usize, x: f64, y: f64, entry_count: usize) -> Option<usize> {
+    if x < layout.list_x as f64 || x >= (layout.list_x + layout.list_w) as f64 {
+        return None;
+    }
+    let rel = y - (layout.list_y + 2) as f64;
+    if rel < 0.0 {
+        return None;
+    }
+    let vi = (rel / ROW_H as f64) as usize;
+    if vi >= layout.list_h_rows {
+        return None;
+    }
+    let idx = offset.checked_add(vi)?;
+    (idx < entry_count).then_some(idx)
+}
+
+/// True if (`x`, `y`) is inside the preview panel including its border
+/// (drawn at `prev_x - 2`, `prev_y - 2` with size `prev_w + 4`).
+fn in_preview(layout: &Layout, x: f64, y: f64) -> bool {
+    x >= (layout.prev_x - 2) as f64
+        && x < (layout.prev_x + layout.prev_w + 2) as f64
+        && y >= (layout.prev_y - 2) as f64
+        && y < (layout.prev_y + layout.prev_h + 2) as f64
+}
+
+/// Double-click: same row clicked again within 500 ms.
+fn is_double_click(last: Option<(Instant, usize)>, now: Instant, idx: usize) -> bool {
+    match last {
+        Some((t, i)) => {
+            i == idx
+                && matches!(now.checked_duration_since(t), Some(d) if d <= Duration::from_millis(500))
+        }
+        None => false,
+    }
+}
+
+/// Convert a wheel event to selection steps (positive = move down).
+/// Positive wheel amount means scroll up/away (winit convention, same as
+/// depgui zoom), so steps negate it. Fractional notches accumulate in
+/// `accum` across events; pixel deltas scale by 50px per notch (as depgui).
+fn wheel_selection_steps(accum: &mut f64, delta: MouseScrollDelta) -> i64 {
+    let amount = match delta {
+        MouseScrollDelta::LineDelta(_, y) => y as f64,
+        MouseScrollDelta::PixelDelta(p) => p.y / 50.0,
+    };
+    *accum += amount;
+    let whole = accum.trunc();
+    *accum -= whole;
+    -(whole as i64)
 }
 
 fn content_slot(content: &Content) -> &'static str {
@@ -438,6 +543,12 @@ struct App {
     window: Option<AppState>,
     initial_path: Option<PathBuf>,
     ctx: Option<Context<Window>>,
+    /// Last cursor position from `CursorMoved` (MouseInput carries none).
+    cursor: (f64, f64),
+    /// Previous list-row click for double-click detection.
+    last_click: Option<(Instant, usize)>,
+    /// Fractional wheel notches carried between events.
+    wheel_accum: f64,
 }
 
 impl App {
@@ -585,6 +696,21 @@ impl ApplicationHandler for App {
                 self.handle_key(event, event_loop);
                 self.redraw();
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x, position.y);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.handle_click();
+                self.redraw();
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.viewer.on_wheel(delta, &mut self.wheel_accum);
+                self.redraw();
+            }
             WindowEvent::RedrawRequested => {
                 self.redraw();
             }
@@ -610,6 +736,15 @@ impl ApplicationHandler for App {
 }
 
 impl App {
+    fn handle_click(&mut self) {
+        let (x, y) = self.cursor;
+        let Some(state) = &self.window else {
+            return;
+        };
+        self.viewer
+            .click_at(&state.layout, x, y, Instant::now(), &mut self.last_click);
+    }
+
     fn handle_key(&mut self, event: winit::event::KeyEvent, event_loop: &ActiveEventLoop) {
         // Physical key codes work on every layout; fall back to logical text.
         let phys = event.physical_key;
@@ -702,6 +837,9 @@ fn main() {
         window: None,
         initial_path: path,
         ctx: None,
+        cursor: (0.0, 0.0),
+        last_click: None,
+        wheel_accum: 0.0,
     };
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("event loop error: {e}");
@@ -942,6 +1080,9 @@ mod tests {
             window: None,
             initial_path: None,
             ctx: None,
+            cursor: (0.0, 0.0),
+            last_click: None,
+            wheel_accum: 0.0,
         }
         .status_lines();
         assert!(l2.contains("q quit"));
@@ -1019,6 +1160,132 @@ mod tests {
             other => panic!("expected animation, got {:?} (status {})", other.as_ref().map(|c| c.summary()), v.status),
         }
         assert!(v.next_tick.is_some(), "playing animation schedules ticks");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn list_row_at_maps_y_to_row() {
+        let layout = Layout::new(1024, 640);
+        // Rows start at list_y + 2, each ROW_H tall (see draw_list).
+        let y0 = (layout.list_y + 2) as f64;
+        assert_eq!(list_row_at(&layout, 0, 10.0, y0, 10), Some(0));
+        assert_eq!(list_row_at(&layout, 0, 10.0, y0 + ROW_H as f64 - 0.1, 10), Some(0));
+        assert_eq!(list_row_at(&layout, 0, 10.0, y0 + ROW_H as f64, 10), Some(1));
+        assert_eq!(list_row_at(&layout, 5, 10.0, y0, 10), Some(5));
+        // Above first row, right of list panel, past last entry, below viewport.
+        assert_eq!(list_row_at(&layout, 0, 10.0, y0 - 0.1, 10), None);
+        assert_eq!(list_row_at(&layout, 0, layout.list_w as f64, y0, 10), None);
+        assert_eq!(list_row_at(&layout, 0, 10.0, y0 + 3.0 * ROW_H as f64, 3), None);
+        let below = y0 + layout.list_h_rows as f64 * ROW_H as f64;
+        assert_eq!(list_row_at(&layout, 0, 10.0, below, 1000), None);
+        assert_eq!(list_row_at(&layout, 0, 10.0, y0, 0), None);
+    }
+
+    #[test]
+    fn in_preview_includes_border() {
+        let layout = Layout::new(1024, 640);
+        assert!(in_preview(&layout, (layout.prev_x - 2) as f64, (layout.prev_y - 2) as f64));
+        assert!(in_preview(&layout, (layout.prev_x + layout.prev_w + 1) as f64, 100.0));
+        assert!(!in_preview(&layout, (layout.prev_x - 3) as f64, 100.0));
+        assert!(!in_preview(&layout, (layout.prev_x + layout.prev_w + 2) as f64, 100.0));
+        assert!(!in_preview(&layout, 500.0, (layout.prev_y - 3) as f64));
+    }
+
+    #[test]
+    fn double_click_window() {
+        let t0 = Instant::now();
+        assert!(is_double_click(Some((t0, 2)), t0 + Duration::from_millis(400), 2));
+        assert!(!is_double_click(Some((t0, 2)), t0 + Duration::from_millis(600), 2));
+        assert!(!is_double_click(Some((t0, 2)), t0 + Duration::from_millis(100), 3));
+        assert!(!is_double_click(None, t0, 2));
+    }
+
+    #[test]
+    fn wheel_steps_sign_and_fractional_accumulation() {
+        let mut accum = 0.0;
+        // Scroll down (negative amount) moves selection down.
+        assert_eq!(wheel_selection_steps(&mut accum, MouseScrollDelta::LineDelta(0.0, -1.0)), 1);
+        assert_eq!(wheel_selection_steps(&mut accum, MouseScrollDelta::LineDelta(0.0, 1.0)), -1);
+        // Fractional notches accumulate until a whole notch is reached.
+        assert_eq!(wheel_selection_steps(&mut accum, MouseScrollDelta::LineDelta(0.0, 0.4)), 0);
+        assert_eq!(wheel_selection_steps(&mut accum, MouseScrollDelta::LineDelta(0.0, 0.4)), 0);
+        assert_eq!(wheel_selection_steps(&mut accum, MouseScrollDelta::LineDelta(0.0, 0.4)), -1);
+        // Pixel deltas: 50px per notch, as in depgui.
+        accum = 0.0;
+        let px = winit::dpi::PhysicalPosition::new(0.0, -100.0);
+        assert_eq!(wheel_selection_steps(&mut accum, MouseScrollDelta::PixelDelta(px)), 2);
+    }
+
+    #[test]
+    fn click_row_selects_then_previews_and_preview_click_toggles_play() {
+        let dir = tmpdir("click");
+        write_shp(&dir.join("a.shp"), 1);
+        write_shp(&dir.join("b.shp"), 1);
+        write_shp(&dir.join("c.shp"), 1);
+        let layout = Layout::new(1024, 640);
+        let row_y = |vi: usize| (layout.list_y + 2 + vi as i64 * ROW_H) as f64 + 1.0;
+        let mut v = Viewer::new(None);
+        v.open(&dir);
+        assert_eq!(v.entries.len(), 3);
+        let mut last = None;
+        let t0 = Instant::now();
+        // First click on row 1 selects only.
+        assert!(v.click_at(&layout, 10.0, row_y(1), t0, &mut last));
+        assert_eq!(v.selected, 1);
+        assert!(v.content.is_none());
+        // Clicking the already-selected row previews it.
+        assert!(v.click_at(&layout, 10.0, row_y(1), t0 + Duration::from_secs(5), &mut last));
+        assert!(matches!(v.content, Some(Content::Shape { .. })));
+        // Click outside both panels is unhandled.
+        assert!(!v.click_at(&layout, 10.0, 5.0, t0, &mut last));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Preview click toggles shape playback on/off.
+        let dir = tmpdir("clickprev");
+        let path = dir.join("t.shp");
+        write_shp(&path, 3);
+        let mut v = Viewer::new(None);
+        v.open(&path);
+        assert!(v.next_tick.is_none(), "shapes start paused");
+        let mut last = None;
+        let (px, py) = ((layout.prev_x + 10) as f64, (layout.prev_y + 10) as f64);
+        assert!(v.click_at(&layout, px, py, Instant::now(), &mut last));
+        assert!(v.next_tick.is_some(), "preview click starts playback");
+        assert!(v.click_at(&layout, px, py, Instant::now(), &mut last));
+        assert!(v.next_tick.is_none(), "second preview click pauses");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wheel_scrolls_list_or_steps_frames_without_list() {
+        let dir = tmpdir("wheel");
+        write_shp(&dir.join("a.shp"), 1);
+        write_shp(&dir.join("b.shp"), 1);
+        write_shp(&dir.join("c.shp"), 1);
+        let mut v = Viewer::new(None);
+        v.open(&dir);
+        let mut accum = 0.0;
+        v.on_wheel(MouseScrollDelta::LineDelta(0.0, -1.0), &mut accum);
+        assert_eq!(v.selected, 1);
+        v.on_wheel(MouseScrollDelta::LineDelta(0.0, 1.0), &mut accum);
+        assert_eq!(v.selected, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // No list: wheel steps frames and stops playback.
+        let dir = tmpdir("wheelframe");
+        let path = dir.join("t.shp");
+        write_shp(&path, 3);
+        let mut v = Viewer::new(None);
+        v.open(&path);
+        v.toggle_play();
+        assert!(v.next_tick.is_some());
+        let mut accum = 0.0;
+        v.on_wheel(MouseScrollDelta::LineDelta(0.0, -1.0), &mut accum);
+        assert!(v.next_tick.is_none(), "wheel frame step stops playback");
+        match &v.content {
+            Some(Content::Shape { frame, .. }) => assert_eq!(*frame, 1),
+            _ => panic!(),
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

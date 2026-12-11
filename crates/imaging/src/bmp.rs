@@ -8,7 +8,7 @@ pub fn read_bmp(bytes: &[u8]) -> Result<Image, ImageError> {
     }
 
     let data_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
-    if bytes.len() < 18 {
+    if bytes.len() < 30 {
         return Err(ImageError::Truncated);
     }
     let dib = 14usize;
@@ -193,4 +193,17 @@ pub fn save_bmp(path: &Path, rgba: &[u8], width: u32, height: u32) -> io::Result
 
 fn row_stride(width: u32, bpp: usize) -> usize {
     ((width as usize * bpp + 31) / 32) * 4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_bm_file_is_truncated_not_panic() {
+        let mut bytes = vec![0u8; 18];
+        bytes[0] = b'B';
+        bytes[1] = b'M';
+        assert!(matches!(read_bmp(&bytes), Err(ImageError::Truncated)));
+    }
 }

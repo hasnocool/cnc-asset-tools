@@ -34,6 +34,12 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Result<(), String> {
     let cmd = args.first().ok_or_else(|| usage().to_string())?;
     let rest = &args[1..];
+    // Consistent choice: subcommand `--help`/`-h` anywhere prints top-level
+    // usage and exits 0 (same as bare `--help`).
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{}", usage());
+        return Ok(());
+    }
     match cmd.as_str() {
         "discover" => cmd_discover(rest),
         "inspect" => cmd_inspect(rest),
@@ -79,40 +85,55 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Extract repeated `--name <n>` flags, returning (names, remaining args).
-fn take_name_flags(args: &[String]) -> (Vec<String>, Vec<String>) {
+fn take_name_flags(args: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
     let mut names = Vec::new();
     let mut rest = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--name" && i + 1 < args.len() {
-            names.push(args[i + 1].clone());
+        if args[i] == "--name" {
+            let v = args.get(i + 1).filter(|v| !v.starts_with("--"))
+                .ok_or("--name needs a value")?;
+            names.push(v.clone());
             i += 2;
         } else {
             rest.push(args[i].clone());
             i += 1;
         }
     }
-    (names, rest)
+    Ok((names, rest))
 }
 
 /// Extract `--<flag> <value>` once; returns (value, remaining args).
-fn take_flag(flag: &str, args: &[String]) -> (Option<String>, Vec<String>) {
+fn take_flag(flag: &str, args: &[String]) -> Result<(Option<String>, Vec<String>), String> {
     let mut value = None;
     let mut rest = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if args[i] == flag && i + 1 < args.len() {
-            value = Some(args[i + 1].clone());
+        if args[i] == flag {
+            let v = args.get(i + 1).filter(|v| !v.starts_with("--"))
+                .ok_or_else(|| format!("{flag} needs a value"))?;
+            value = Some(v.clone());
             i += 2;
         } else {
             rest.push(args[i].clone());
             i += 1;
         }
     }
-    (value, rest)
+    Ok((value, rest))
+}
+
+/// Error naming any `--*` arg not in `allowed`.
+fn reject_unknown_flags(rest: &[String], allowed: &[&str]) -> Result<(), String> {
+    for a in rest {
+        if a.starts_with("--") && !allowed.contains(&a.as_str()) {
+            return Err(format!("unknown flag '{a}'"));
+        }
+    }
+    Ok(())
 }
 
 fn one_arg(rest: &[String], cmd: &str) -> Result<String, String> {
+    reject_unknown_flags(rest, &[])?;
     if rest.len() != 1 {
         return Err(format!("{cmd} takes exactly one argument"));
     }
@@ -301,6 +322,7 @@ fn sniff(bytes: &[u8], hint_name: &str) -> Kind {
 // ---------------------------------------------------------------------------
 
 fn cmd_discover(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags(args, &["--json"])?;
     let json = args.iter().any(|a| a == "--json");
     let others: Vec<_> = args.iter().filter(|a| !a.starts_with("--")).collect();
     if !others.is_empty() {
@@ -478,6 +500,7 @@ fn cmd_mix(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "find" => {
+            reject_unknown_flags(rest, &[])?;
             if rest.len() != 2 {
                 return Err("mix find takes <archive> <name>".into());
             }
@@ -491,13 +514,15 @@ fn cmd_mix(args: &[String]) -> Result<(), String> {
             }
         }
         "extract" => {
-            let (names, rest) = take_name_flags(rest);
+            let (names, rest) = take_name_flags(rest)?;
+            reject_unknown_flags(&rest, &[])?;
             if rest.len() != 2 {
                 return Err("mix extract takes <archive> <outdir> [--name <n>]...".into());
             }
             cmd_mix_extract(&rest[0], &rest[1], &names)
         }
         "create" => {
+            reject_unknown_flags(rest, &[])?;
             if rest.len() < 2 {
                 return Err("mix create takes <archive> <file>...".into());
             }
@@ -605,7 +630,7 @@ fn cmd_shp(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_shp_render(args: &[String]) -> Result<(), String> {
-    let (palette_flag, rest) = take_flag("--palette", args);
+    let (palette_flag, rest) = take_flag("--palette", args)?;
     // --frame N / --all; default --frame 0.
     let mut all = false;
     let mut frame: usize = 0;
@@ -614,12 +639,14 @@ fn cmd_shp_render(args: &[String]) -> Result<(), String> {
     while i < rest.len() {
         match rest[i].as_str() {
             "--all" => all = true,
-            "--frame" if i + 1 < rest.len() => {
-                frame = rest[i + 1]
-                    .parse()
-                    .map_err(|_| format!("bad --frame value '{}'", rest[i + 1]))?;
+            "--frame" => {
+                let v = rest.get(i + 1).filter(|v| !v.starts_with("--"))
+                    .ok_or("--frame needs a value")?;
+                frame = v.parse()
+                    .map_err(|_| format!("bad --frame value '{v}'"))?;
                 i += 1;
             }
+            other if other.starts_with("--") => return Err(format!("unknown flag '{other}'")),
             other => rest_final.push(other.to_string()),
         }
         i += 1;
@@ -689,6 +716,7 @@ fn cmd_aud(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "decode" => {
+            reject_unknown_flags(rest, &[])?;
             if rest.len() != 2 {
                 return Err("aud decode takes <file> <out.wav>".into());
             }
@@ -725,8 +753,9 @@ fn cmd_vqa(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "decode" => {
-            let (palette_flag, rest) = take_flag("--palette", rest);
-            let (audio_flag, rest) = take_flag("--audio", &rest);
+            let (palette_flag, rest) = take_flag("--palette", rest)?;
+            let (audio_flag, rest) = take_flag("--audio", &rest)?;
+            reject_unknown_flags(&rest, &[])?;
             if rest.len() != 2 {
                 return Err("vqa decode takes <file> <outdir> [--palette <pal>] [--audio <out.wav>]"
                     .into());
@@ -789,7 +818,8 @@ fn cmd_wsa(args: &[String]) -> Result<(), String> {
     if args.first().map(String::as_str) != Some("decode") {
         return Err("wsa needs a subcommand: decode <file> [--palette <pal>] <outdir>".into());
     }
-    let (palette_flag, rest) = take_flag("--palette", &args[1..]);
+    let (palette_flag, rest) = take_flag("--palette", &args[1..])?;
+    reject_unknown_flags(&rest, &[])?;
     if rest.len() != 2 {
         return Err("wsa decode takes <file> [--palette <pal>] <outdir>".into());
     }
@@ -839,6 +869,7 @@ fn cmd_img(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "convert" => {
+            reject_unknown_flags(rest, &[])?;
             if rest.len() != 2 {
                 return Err("img convert takes <in> <out.{png,tga,bmp,ppm}>".into());
             }
@@ -869,23 +900,34 @@ mod tests {
     fn take_name_flags_extracts_repeats() {
         let (names, rest) = take_name_flags(&args(&[
             "a.mix", "--name", "FOO.TXT", "outdir", "--name", "BAR.TXT",
-        ]));
+        ])).unwrap();
         assert_eq!(names, vec!["FOO.TXT", "BAR.TXT"]);
         assert_eq!(rest, vec!["a.mix", "outdir"]);
     }
 
     #[test]
     fn take_name_flags_no_flags() {
-        let (names, rest) = take_name_flags(&args(&["a.mix", "outdir"]));
+        let (names, rest) = take_name_flags(&args(&["a.mix", "outdir"])).unwrap();
         assert!(names.is_empty());
         assert_eq!(rest, vec!["a.mix", "outdir"]);
     }
 
     #[test]
     fn take_flag_pulls_value() {
-        let (value, rest) = take_flag("--palette", &args(&["f.shp", "--palette", "p.pal", "o.png"]));
+        let (value, rest) = take_flag("--palette", &args(&["f.shp", "--palette", "p.pal", "o.png"])).unwrap();
         assert_eq!(value.as_deref(), Some("p.pal"));
         assert_eq!(rest, vec!["f.shp", "o.png"]);
+    }
+
+    #[test]
+    fn strict_parsing_errors_name_flag() {
+        let e = run(&args(&["discover", "--bogus"])).unwrap_err();
+        assert!(e.contains("--bogus"), "{e}");
+        let e = run(&args(&["shp", "render", "f.shp", "o.png", "--palette"])).unwrap_err();
+        assert!(e.contains("--palette"), "{e}");
+        let e = run(&args(&["discover", "extra"])).unwrap_err();
+        assert!(e.contains("positional"), "{e}");
+        assert!(run(&args(&["mix", "--help"])).is_ok());
     }
 
     #[test]

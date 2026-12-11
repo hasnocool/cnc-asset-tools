@@ -54,6 +54,16 @@ pub fn to_json(graph: &Graph) -> String {
 pub fn from_json(text: &str) -> Result<Graph, DepError> {
     let jg: JsonGraph =
         serde_json::from_str(text).map_err(|e| DepError::Json(e.to_string()))?;
+    let node_count = jg.nodes.len();
+    let mut seen = HashSet::with_capacity(node_count);
+    for n in &jg.nodes {
+        if n.id as usize >= node_count || !seen.insert(n.id) {
+            return Err(DepError::BadGraph(format!(
+                "node id {} is not a dense 0..{} id",
+                n.id, node_count
+            )));
+        }
+    }
     let mut g = Graph::default();
     for n in jg.nodes {
         while g.nodes.len() <= n.id as usize {
@@ -282,5 +292,16 @@ fn edge_kind_name(k: EdgeKind) -> &'static str {
         EdgeKind::Audio => "audio",
         EdgeKind::Video => "video",
         EdgeKind::Remap => "remap",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_node_id_rejected() {
+        let text = r#"{"nodes":[{"id":4000000000,"label":"x","kind":"Other","detail":""}],"edges":[]}"#;
+        assert!(matches!(from_json(text), Err(DepError::BadGraph(_))));
     }
 }

@@ -33,6 +33,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         print_usage();
         return Ok(ExitCode::from(2));
     };
+    // Consistent choice: subcommand `--help`/`-h` anywhere prints usage, exit 0.
+    if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+        print_usage();
+        return Ok(ExitCode::SUCCESS);
+    }
     match cmd.as_str() {
         "scan" => cmd_scan(&args[1..]),
         "stats" => cmd_stats(&args[1..]),
@@ -111,6 +116,19 @@ fn print_node(n: &cnc_deps::Node) {
     println!("  detail: {}", n.detail);
 }
 
+/// Value after flag at `*i`; advances `*i`. Errors naming flag if missing or another flag.
+fn flag_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    args.get(*i)
+        .filter(|v| !v.starts_with("--"))
+        .ok_or_else(|| format!("{flag} needs a value"))
+        .map(|s| s.clone())
+}
+
+fn unknown_flag(a: &str) -> String {
+    format!("unknown flag `{a}`")
+}
+
 // ---------------------------------------------------------------------------
 // scan
 // ---------------------------------------------------------------------------
@@ -124,16 +142,13 @@ fn cmd_scan(args: &[String]) -> Result<ExitCode, String> {
         match args[i].as_str() {
             "--no-ini" => opts.parse_ini = false,
             "--max-entries" => {
-                i += 1;
-                opts.max_entries = args
-                    .get(i)
-                    .and_then(|v| v.parse().ok())
-                    .ok_or("--max-entries needs a number")?;
+                let v = flag_value(args, &mut i, "--max-entries")?;
+                opts.max_entries = v.parse().map_err(|_| "--max-entries needs a number".to_string())?;
             }
             "--out" => {
-                i += 1;
-                out = Some(args.get(i).ok_or("--out needs a path")?.clone());
+                out = Some(flag_value(args, &mut i, "--out")?);
             }
+            other if other.starts_with("--") => return Err(unknown_flag(other)),
             other if root.is_none() => root = Some(other.to_string()),
             other => return Err(format!("unexpected argument `{other}`")),
         }
@@ -166,6 +181,12 @@ fn cmd_scan(args: &[String]) -> Result<ExitCode, String> {
 // ---------------------------------------------------------------------------
 
 fn cmd_stats(args: &[String]) -> Result<ExitCode, String> {
+    if let Some(f) = args.iter().find(|a| a.starts_with("--")) {
+        return Err(unknown_flag(f));
+    }
+    if args.len() > 1 {
+        return Err(format!("unexpected argument `{}`", args[1]));
+    }
     let path = args.first().ok_or("stats needs <graph.json>")?;
     let g = load_graph(path)?;
     let s = g.stats();
@@ -194,14 +215,17 @@ fn cmd_query(args: &[String]) -> Result<ExitCode, String> {
             "--refs" => refs = true,
             "--deps" => {}
             "--path" => {
-                i += 1;
-                path_target = Some(args.get(i).ok_or("--path needs a target")?.clone());
+                path_target = Some(flag_value(args, &mut i, "--path")?);
             }
+            other if other.starts_with("--") => return Err(unknown_flag(other)),
             other => pos.push(other.to_string()),
         }
         i += 1;
     }
     let deps = args.iter().any(|a| a == "--deps");
+    if pos.len() > 2 {
+        return Err(format!("unexpected argument `{}`", pos[2]));
+    }
     if pos.len() < 2 {
         return Err("query needs <graph.json> <node-label-or-id>".into());
     }
@@ -293,12 +317,16 @@ fn cmd_tree(args: &[String]) -> Result<ExitCode, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--depth" => {
-                i += 1;
-                depth = args.get(i).and_then(|v| v.parse().ok()).ok_or("--depth needs a number")?;
+                let v = flag_value(args, &mut i, "--depth")?;
+                depth = v.parse().map_err(|_| "--depth needs a number".to_string())?;
             }
+            other if other.starts_with("--") => return Err(unknown_flag(other)),
             other => pos.push(other.to_string()),
         }
         i += 1;
+    }
+    if pos.len() > 2 {
+        return Err(format!("unexpected argument `{}`", pos[2]));
     }
     if pos.len() < 2 {
         return Err("tree needs <graph.json> <root>".into());
@@ -329,16 +357,19 @@ fn export_cmd(args: &[String], mermaid: bool) -> Result<ExitCode, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--edge" => {
-                i += 1;
-                kind = Some(parse_edge_kind(args.get(i).ok_or("--edge needs a kind")?)?);
+                let v = flag_value(args, &mut i, "--edge")?;
+                kind = Some(parse_edge_kind(&v)?);
             }
             "--out" => {
-                i += 1;
-                out = Some(args.get(i).ok_or("--out needs a path")?.clone());
+                out = Some(flag_value(args, &mut i, "--out")?);
             }
+            other if other.starts_with("--") => return Err(unknown_flag(other)),
             other => pos.push(other.to_string()),
         }
         i += 1;
+    }
+    if pos.len() > 1 {
+        return Err(format!("unexpected argument `{}`", pos[1]));
     }
     let Some(path) = pos.first() else {
         return Err(format!("{} needs <graph.json>", if mermaid { "mermaid" } else { "dot" }));
@@ -351,4 +382,36 @@ fn export_cmd(args: &[String], mermaid: bool) -> Result<ExitCode, String> {
     };
     write_out(out.as_ref(), &text)?;
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn strict_parsing_errors_name_flag() {
+        let e = cmd_scan(&args(&["--bogus"])).unwrap_err();
+        assert!(e.contains("--bogus"), "{e}");
+        let e = cmd_scan(&args(&[".", "--out"])).unwrap_err();
+        assert!(e.contains("--out"), "{e}");
+        let e = cmd_stats(&args(&["g.json", "extra"])).unwrap_err();
+        assert!(e.contains("extra"), "{e}");
+        let e = cmd_stats(&args(&["--bogus"])).unwrap_err();
+        assert!(e.contains("--bogus"), "{e}");
+        let e = cmd_query(&args(&["g.json", "n", "extra"])).unwrap_err();
+        assert!(e.contains("extra"), "{e}");
+        let e = cmd_query(&args(&["g.json", "n", "--path"])).unwrap_err();
+        assert!(e.contains("--path"), "{e}");
+        let e = cmd_dot(&args(&["g.json", "--bogus"])).unwrap_err();
+        assert!(e.contains("--bogus"), "{e}");
+        let e = cmd_dot(&args(&["g.json", "extra"])).unwrap_err();
+        assert!(e.contains("extra"), "{e}");
+        let e = cmd_mermaid(&args(&["g.json", "--edge"])).unwrap_err();
+        assert!(e.contains("--edge"), "{e}");
+        assert_eq!(run(&args(&["stats", "--help"])).unwrap(), ExitCode::SUCCESS);
+    }
 }

@@ -98,8 +98,8 @@ pub fn decode(bytes: &[u8]) -> Result<(Image, Option<[u8; 768]>), ImageError> {
 
         for x in 0..w {
             let (r, g, b) = match (bpp, nplanes) {
-                (8, 1) => pal_at(&pal_data, planes[0][x] as usize, (0, 0, 0)),
-                (8, 3) => (planes[0][x], planes[1][x], planes[2][x]),
+                (8, 1) => pal_at(&pal_data, planes[0].get(x).copied().unwrap_or(0) as usize, (0, 0, 0)),
+                (8, 3) => (planes[0].get(x).copied().unwrap_or(0), planes[1].get(x).copied().unwrap_or(0), planes[2].get(x).copied().unwrap_or(0)),
                 (1, 1) => {
                     let byte = planes[0].get(x / 8).copied().unwrap_or(0);
                     let bit = (byte >> (7 - (x % 8))) & 1;
@@ -125,4 +125,25 @@ pub fn decode(bytes: &[u8]) -> Result<(Image, Option<[u8; 768]>), ImageError> {
     }
 
     Ok((Image { width, height, rgba }, pal_data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_bytes_per_line_does_not_panic() {
+        let mut pcx = vec![0u8; 128];
+        pcx[0] = 0x0A;
+        pcx[2] = 1;
+        pcx[3] = 8;
+        pcx[8] = 99;
+        pcx[10] = 0;
+        pcx[65] = 1;
+        pcx[66] = 1;
+        pcx.extend_from_slice(&[0xC1, 5]);
+        let (img, _) = decode(&pcx).expect("decode pcx with short bytes_per_line");
+        assert_eq!(img.width, 100);
+        assert_eq!(img.height, 1);
+    }
 }

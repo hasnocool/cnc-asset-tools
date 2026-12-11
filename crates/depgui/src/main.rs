@@ -4,13 +4,14 @@
 //! (BFS layers or a seeded spring relaxation), and renders it with
 //! winit + softbuffer. Keyboard: arrows/WASD pan, +/- zoom, click select,
 //! `f` focus one-hop neighbourhood, `t` layered, `g` spring, `k` cycle edge
-//! filter, `/` search, `q` quit, `r` reset view.
+//! filter, `/` search, `h` legend, `q` quit, `r` reset view.
 mod font;
 mod logging;
 mod preview;
 
 use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU32;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -59,6 +60,7 @@ struct View {
     filter: Option<EdgeKind>,
     query: String,
     searching: bool,
+    show_legend: bool,
     status: String,
     pan: (f32, f32),
     zoom: f32,
@@ -152,6 +154,7 @@ impl View {
             filter: None,
             query: String::new(),
             searching: false,
+            show_legend: true,
             status: String::new(),
             pan: (40.0, 60.0),
             zoom: 0.8,
@@ -643,28 +646,27 @@ impl View {
             return;
         }
         let q = self.query.to_ascii_lowercase();
-        let start = self.selected.map(|s| s + 1).unwrap_or(0);
-        let order: Vec<usize> = (0..self.graph.nodes.len())
-            .map(|k| (start + k) % self.graph.nodes.len())
-            .collect();
-        if let Some(&hit) = order
-            .iter()
-            .find(|&&i| self.graph.nodes[i].label.to_ascii_lowercase().contains(&q))
-        {
-            self.focus = true;
-            if self.groups.iter().any(|g| g.node == hit) {
-                self.toggle_group(hit);
-            }
-            self.set_selection(Some(hit));
-            self.rebuild_view();
-            let (x, y) = self.screen_pos(hit);
-            self.pan.0 -= x - 400.0;
-            self.pan.1 -= y - 300.0;
-            self.log.info(format!("search hit: {}", self.graph.nodes[hit].label));
+        let matches = Vec::from_iter((0..self.graph.nodes.len()).filter(|i| self.graph.nodes[*i].label.to_ascii_lowercase().contains(&q)));
+        if matches.is_empty() {
+            self.status = format!("no match for '{}'", self.query);
+            self.log.info(self.status.clone());
+            return;
         }
+        let start = self.selected.map(|s| s + 1).unwrap_or(0);
+        let hit = (0..self.graph.nodes.len()).map(|k| (start + k) % self.graph.nodes.len()).find(|i| matches.contains(i)).unwrap();
+        let k = matches.iter().position(|m| *m == hit).unwrap() + 1;
+        if self.groups.iter().any(|g| g.node == hit) {
+            self.toggle_group(hit);
+        }
+        self.set_selection(Some(hit));
+        self.rebuild_view();
+        let (x, y) = self.screen_pos(hit);
+        self.pan.0 -= x - 400.0;
+        self.pan.1 -= y - 300.0;
+        self.status = format!("{k}/{} matches", matches.len());
+        self.log.info(format!("search hit: {}", self.graph.nodes[hit].label));
     }
 }
-
 fn node_color(kind: NodeKind) -> u32 {
     match kind {
         NodeKind::Archive => 0x00_89_7BFF,
@@ -1087,6 +1089,36 @@ fn draw_log(canvas: &mut Canvas, v: &View) {
     }
 }
 
+fn draw_legend(canvas: &mut Canvas, v: &View) {
+    if !v.show_legend {
+        return;
+    }
+    let pw = 140i64;
+    let ph = 216i64;
+    if pw + 24 > canvas.w as i64 || ph + 24 > canvas.h as i64 {
+        return;
+    }
+    let preview_w = if v.preview.is_some() { v.preview_panel_width() as i64 } else { 0 };
+    let x0 = canvas.w as i64 - preview_w - pw - 8;
+    let y0 = 8i64;
+    canvas.rect(x0, y0, pw, ph, 0x00_14_14_1C);
+    canvas.outline(x0, y0, pw, ph, 0x00_33_33_46);
+    canvas.text(x0 + 8, y0 + 6, "legend (h)", 0x00_FF_E0_6C);
+    let mut y = y0 + 22;
+    let node_kinds = [NodeKind::Archive, NodeKind::Entry, NodeKind::IniSection, NodeKind::IniKey, NodeKind::Image, NodeKind::Shape, NodeKind::Audio, NodeKind::Video, NodeKind::Palette, NodeKind::Other];
+    for kind in node_kinds {
+        canvas.rect(x0 + 8, y + 1, 12, 8, node_color(kind));
+        canvas.text(x0 + 24, y, &format!("{kind:?}"), 0x00_CC_CC_DD);
+        y += 11;
+    }
+    y += 4;
+    let edge_kinds = [EdgeKind::Contains, EdgeKind::References, EdgeKind::Palette, EdgeKind::Audio, EdgeKind::Video, EdgeKind::Remap];
+    for kind in edge_kinds {
+        canvas.line(x0 + 8, y + 4, x0 + 20, y + 4, edge_color(kind));
+        canvas.text(x0 + 24, y, edge_name(kind), 0x00_CC_CC_DD);
+        y += 11;
+    }
+}
 fn draw_view(canvas: &mut Canvas, v: &View) {
     let visible: HashSet<usize> = v.visible.iter().copied().collect();
     // Edges first.
@@ -1156,9 +1188,10 @@ fn draw_view(canvas: &mut Canvas, v: &View) {
     canvas.text(
         8,
         canvas.h as i64 - 20,
-        "q quit  arrows pan  +/- zoom  t/g layout  f focus  n next archive  p play  x export  k filter  / search",
+        "q quit  arrows pan  +/- zoom  t/g layout  f focus  n next archive  p play  x export  k filter  / search  h legend",
         0x00_77_77_88,
     );
+    draw_legend(canvas, v);
     draw_preview(canvas, v);
     draw_log(canvas, v);
 }
@@ -1221,7 +1254,6 @@ impl App {
                     v.query.pop();
                 }
                 Key::Named(NamedKey::Enter) => {
-                    v.searching = false;
                     v.search_next();
                 }
                 Key::Named(NamedKey::Escape) => {
@@ -1304,6 +1336,9 @@ impl App {
                         }
                         'l' | 'L' => {
                             v.log.visible = !v.log.visible;
+                        }
+                        'h' | 'H' => {
+                            v.show_legend = !v.show_legend;
                         }
                         'a' | 'A' => v.pan.0 += 40.0,
                         'd' | 'D' => v.pan.0 -= 40.0,
@@ -1686,11 +1721,25 @@ fn run_audit(path: &str, debug: bool, logfile: Option<String>) {
                 eprintln!("audit log: {f}");
             }
         }
-        Err(e) => eprintln!("cncdepview: {e}"),
+        Err(e) => { eprintln!("cncdepview: {e}"); std::process::exit(1); }
     }
 }
+const USAGE: &str = "usage: cncdepview PATH [flags]\n\
+  PATH graph JSON or asset root\n\
+  --render OUT.png  headless render to PNG\n\
+  --preview LABEL  preview node LABEL in render\n\
+  --preview-frame N  frame N for --preview\n\
+  --select LABEL  select node LABEL in render\n\
+  --overview  render overview (no focus or selection)\n\
+  --expand  expand selected group in render\n\
+  --audit  headless audit\n\
+  --debug  verbose logging\n\
+  --logs  show log panel\n\
+  --log FILE  log file\n\
+  --audio-position SECS  audio offset for --preview\n\
+  --help, -h  this help\n";
 
-fn main() {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut render: Option<String> = None;
     let mut preview_arg: Option<String> = None;
@@ -1705,24 +1754,50 @@ fn main() {
     let mut audio_position: Option<f64> = None;
     let mut path: Option<String> = None;
     let mut i = 0;
-    while i < args.len() {
+    while i != args.len() {
+        if args[i] == "--help" || args[i] == "-h" {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
         if args[i] == "--render" {
-            render = args.get(i + 1).cloned();
+            let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
+                eprintln!("cncdepview: {} requires a value\n{USAGE}", args[i]);
+                return ExitCode::from(2);
+            };
+            render = Some(v.clone());
             i += 2;
             continue;
         }
         if args[i] == "--preview" {
-            preview_arg = args.get(i + 1).cloned();
+            let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
+                eprintln!("cncdepview: {} requires a value\n{USAGE}", args[i]);
+                return ExitCode::from(2);
+            };
+            preview_arg = Some(v.clone());
             i += 2;
             continue;
         }
         if args[i] == "--preview-frame" {
-            preview_frame = args.get(i + 1).and_then(|s| s.parse().ok());
+            let Some(v) = args.get(i + 1) else {
+                eprintln!("cncdepview: {} requires a value\n{USAGE}", args[i]);
+                return ExitCode::from(2);
+            };
+            match v.parse() {
+                Ok(n) => preview_frame = Some(n),
+                Err(_) => {
+                    eprintln!("cncdepview: invalid value for {}: {v:?}\n{USAGE}", args[i]);
+                    return ExitCode::from(2);
+                }
+            }
             i += 2;
             continue;
         }
         if args[i] == "--select" {
-            select_arg = args.get(i + 1).cloned();
+            let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
+                eprintln!("cncdepview: {} requires a value\n{USAGE}", args[i]);
+                return ExitCode::from(2);
+            };
+            select_arg = Some(v.clone());
             i += 2;
             continue;
         }
@@ -1752,33 +1827,52 @@ fn main() {
             continue;
         }
         if args[i] == "--log" {
-            logfile = args.get(i + 1).cloned();
+            let Some(v) = args.get(i + 1).filter(|s| !s.starts_with('-')) else {
+                eprintln!("cncdepview: {} requires a value\n{USAGE}", args[i]);
+                return ExitCode::from(2);
+            };
+            logfile = Some(v.clone());
             i += 2;
             continue;
         }
         if args[i] == "--audio-position" {
-            audio_position = args.get(i + 1).and_then(|s| s.parse().ok());
+            let Some(v) = args.get(i + 1) else {
+                eprintln!("cncdepview: {} requires a value\n{USAGE}", args[i]);
+                return ExitCode::from(2);
+            };
+            match v.parse() {
+                Ok(n) => audio_position = Some(n),
+                Err(_) => {
+                    eprintln!("cncdepview: invalid value for {}: {v:?}\n{USAGE}", args[i]);
+                    return ExitCode::from(2);
+                }
+            }
             i += 2;
             continue;
         }
-        if path.is_none() && !args[i].starts_with('-') {
+        if args[i].starts_with('-') && args[i].len() > 1 {
+            eprintln!("cncdepview: unknown flag {}\n{USAGE}", args[i]);
+            return ExitCode::from(2);
+        }
+        if path.is_none() {
             path = Some(args[i].clone());
         }
         i += 1;
     }
     if audit {
         let Some(path) = path else {
-            eprintln!("usage: cncdepview <graph.json | asset-root> --audit");
-            return;
+            eprintln!("{USAGE}");
+            return ExitCode::FAILURE;
         };
         run_audit(&path, debug, logfile);
-        return;
+        return ExitCode::SUCCESS;
     }
     if let Some(out) = render {
         let Some(path) = path else {
-            eprintln!("usage: cncdepview <graph.json | asset-root> --render <out.png>");
-            return;
+            eprintln!("{USAGE}");
+            return ExitCode::FAILURE;
         };
+        let mut failed = false;
         match load_graph(&path) {
             Ok(graph) => {
                 let mut v = View::new(graph);
@@ -1813,6 +1907,7 @@ fn main() {
                         v.rebuild_view();
                     } else {
                         eprintln!("no node labeled {label:?}");
+                        failed = true;
                     }
                 }
                 if let Some(label) = &preview_arg {
@@ -1837,19 +1932,19 @@ fn main() {
                             }
                             v.log_preview_state();
                         }
-                        None => eprintln!("no node labeled {label:?}"),
+                        None => { eprintln!("no node labeled {label:?}"); failed = true; }
                     }
                 }
                 let mut canvas = Canvas::new(1600, 1000);
                 draw_view(&mut canvas, &v);
                 match save_png(&out, &canvas) {
                     Ok(()) => println!("wrote {out}"),
-                    Err(e) => eprintln!("{e}"),
+                    Err(e) => { eprintln!("{e}"); failed = true; }
                 }
             }
-            Err(e) => eprintln!("{e}"),
+            Err(e) => { eprintln!("{e}"); return ExitCode::FAILURE; }
         }
-        return;
+        return if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS };
     }
     let event_loop = EventLoop::new().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -1864,6 +1959,7 @@ fn main() {
         last_audio_log: None,
     };
     event_loop.run_app(&mut app).expect("run app");
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -1936,6 +2032,32 @@ mod tests {
         v.query = "c.pal".into();
         v.search_next();
         assert_eq!(v.selected.map(|i| v.graph.nodes[i].label.as_str()), Some("C.PAL"));
+    }
+    #[test]
+    fn search_next_cycles_matches_and_reports_count() {
+        let mut v = sample_view();
+        v.query = "a".into();
+        v.search_next();
+        assert_eq!(v.selected.map(|i| v.graph.nodes[i].label.as_str()), Some("A.MIX"));
+        assert_eq!(v.status, "1/2 matches");
+        assert!(!v.focus);
+        v.search_next();
+        assert_eq!(v.selected.map(|i| v.graph.nodes[i].label.as_str()), Some("C.PAL"));
+        assert_eq!(v.status, "2/2 matches");
+        v.search_next();
+        assert_eq!(v.selected.map(|i| v.graph.nodes[i].label.as_str()), Some("A.MIX"));
+        assert_eq!(v.status, "1/2 matches");
+    }
+
+    #[test]
+    fn search_next_no_match_reports_query() {
+        let mut v = sample_view();
+        v.selected = Some(0);
+        v.query = "zzz".into();
+        v.search_next();
+        assert_eq!(v.selected, Some(0));
+        assert_eq!(v.status, "no match for 'zzz'");
+        assert!(!v.focus);
     }
 
     #[test]
